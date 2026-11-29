@@ -518,6 +518,9 @@ void Application::initInputDispatch() {
     if (m_notificationToast.onKeyboardEvent(event)) {
       return;
     }
+    if (m_bar.onKeyboardEvent(event)) {
+      return;
+    }
     if (m_panelManager.onKeyboardEvent(event)) {
       return;
     }
@@ -898,6 +901,7 @@ void Application::initBarDockAndLayout() {
   m_bar.initialize({
       .platform = m_compositorPlatform,
       .config = m_configService,
+      .asyncTextures = &m_asyncTextureCache,
       .notifications = &m_notificationManager,
       .tray = m_trayService.get(),
       .audio = m_pipewireService.get(),

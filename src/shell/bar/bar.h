@@ -6,10 +6,14 @@
 #include "shell/bar/bar_services.h"
 #include "shell/bar/widget_action_dispatcher.h"
 #include "shell/bar/widget_factory.h"
+#include "shell/clipboard/clipboard_panel.h"
 #include "shell/dialogs/layer_popup_host.h"
 #include "wayland/surface.h"
 
+#include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -19,6 +23,8 @@
 #include <vector>
 
 class TaskbarWidget;
+class ContextMenuPopup;
+struct Color;
 
 class ConfigService;
 class CompositorPlatform;
@@ -29,6 +35,7 @@ class IpcService;
 class LockKeysService;
 class ModemManagerService;
 class MprisService;
+class AsyncTextureCache;
 class BluetoothService;
 class BrightnessService;
 class ClipboardService;
@@ -41,6 +48,7 @@ class PipeWireService;
 class PipeWireSpectrum;
 class PowerProfilesService;
 class RenderContext;
+class ClipboardPanel;
 class SystemMonitorService;
 class UPowerService;
 class TrayService;
@@ -53,7 +61,11 @@ namespace scripting {
   class ScriptApiContext;
 }
 struct PointerEvent;
+struct KeyboardEvent;
+struct wl_data_offer;
 struct wl_surface;
+
+enum class ShelfDragEvent : std::uint8_t { DragEnter, DragLeave, DragMotion, DragDrop };
 
 class Bar {
 public:
@@ -93,6 +105,7 @@ public:
   // already been mutated in place and only a repaint is needed.
   void requestRedraw();
   bool onPointerEvent(const PointerEvent& event);
+  bool onKeyboardEvent(const KeyboardEvent& event);
   bool isRunning() const noexcept;
   std::optional<LayerPopupParentContext> popupParentContextForSurface(wl_surface* surface) const noexcept;
   std::optional<LayerPopupParentContext> preferredPopupParentContext(wl_output* output) const noexcept;
@@ -146,6 +159,49 @@ private:
   void rebuildInstanceContents(BarInstance& instance, const BarConfig& newConfig);
   BarServices services() const;
   void buildScene(BarInstance& instance, std::uint32_t width, std::uint32_t height);
+  void buildNotchScene(BarInstance& instance, std::uint32_t width, std::uint32_t height);
+  void buildNotchDashboard(BarInstance& instance);
+  void layoutNotchDashboard(BarInstance& instance, Renderer& renderer, float w, float h);
+  void updateNotchContent(BarInstance& instance);
+  void setNotchActiveTab(BarInstance& instance, std::size_t tab);
+  void buildNotchTabHome(BarInstance& instance);
+  void openNotchSinkDropdown(BarInstance& instance, Node* anchorNode = nullptr);
+  void openNotchSourceDropdown(BarInstance& instance, Node* anchorNode = nullptr);
+  void animateNotchHoverPill(BarInstance& instance, Box* pill, bool hovered);
+  Glyph* notchHoverIcon(BarInstance& instance, Node* parent, float x, float y, float size,
+                        const std::string& glyphName, Color color, std::function<void()> onClick,
+                        Box** outPill = nullptr, InputArea** outArea = nullptr);
+  std::unique_ptr<Flex> makeHoverButton(BarInstance& instance, const std::string& glyphName,
+                                        Glyph** outGlyph, std::function<void()> onClick,
+                                        float btn = 44.0F, float glyphSize = 24.0F);
+  void buildNotchTabMusic(BarInstance& instance);
+  void buildNotchTabClipboard(BarInstance& instance);
+  void buildNotchTabAlerts(BarInstance& instance);
+  void buildNotchTabShelf(BarInstance& instance);
+  void buildNotchTabNotes(BarInstance& instance);
+  void buildNotchTabCalendar(BarInstance& instance);
+  void buildNotchTabSearch(BarInstance& instance);
+  void buildNotchTabSound(BarInstance& instance);
+  void buildNotchTabBluetooth(BarInstance& instance);
+  void buildNotchTabSystem(BarInstance& instance);
+  void buildNotchTabSnippets(BarInstance& instance);
+  void buildNotchTabTools(BarInstance& instance);
+  void recomputeNotchGeometry(BarInstance& instance);
+  void layoutNotchContent(BarInstance& instance, Renderer& renderer);
+  void animateNotchExpand(BarInstance& instance, bool expand);
+  void scheduleNotchCollapse(BarInstance& instance);
+  bool handleNotchPointerEvent(BarInstance& instance, const PointerEvent& event);
+  void handleNotchDataDeviceEvent(wl_surface* surface, ShelfDragEvent type, wl_data_offer* offer, std::uint32_t serial, double sx, double sy);
+  void openShelfContextMenu(wl_surface* surface, const std::string& fpath);
+  // Shelf file-staging helpers.
+  void shelfScan();
+  void shelfAddFiles(BarInstance& instance);
+  void shelfZip(BarInstance& instance);
+  void shelfUnzip(BarInstance& instance);
+  void shelfConvert(BarInstance& instance);
+  void shelfCapture(BarInstance& instance);
+  void shelfClear(BarInstance& instance);
+  void updateNotchShelf(BarInstance& instance);
   void prepareFrame(BarInstance& instance, bool needsUpdate, bool needsLayout);
   void updateWidgets(BarInstance& instance);
   void applyBarCompositorBlur(BarInstance& instance) const;
@@ -195,6 +251,11 @@ private:
   HttpClient* m_httpClient = nullptr;
   WeatherService* m_weatherService = nullptr;
   RenderContext* m_renderContext = nullptr;
+  AsyncTextureCache* m_asyncTextures = nullptr;
+  std::unique_ptr<ContextMenuPopup> m_notchSinkPopup;
+  std::unique_ptr<ContextMenuPopup> m_notchSourcePopup;
+  std::unique_ptr<ContextMenuPopup> m_notchBluetoothPopup;
+  std::unique_ptr<ContextMenuPopup> m_notchConvertPopup;
   GammaService* m_nightLight = nullptr;
   noctalia::theme::ThemeService* m_themeService = nullptr;
   BluetoothService* m_bluetooth = nullptr;
@@ -228,8 +289,21 @@ private:
   Timer m_workspaceRevealDebounce;
   Timer m_workspacePeekHideTimer;
   std::unordered_set<std::uint32_t> m_pendingWorkspaceRevealOutputs;
+  std::unordered_set<std::string> m_pendingArtDownloads;
+  std::weak_ptr<void> m_aliveGuard;
+  std::string m_lastHomeArtUrl;
+  std::string m_lastMusicArtUrl;
   std::unordered_map<std::uint32_t, std::string> m_lastActiveWorkspaceByOutput;
   bool m_overlayDisplaySuppressed = false;
   bool m_wasVisibleBeforeOverlaySuppress = false;
   bool m_smartAutoHideReevalQueued = false;
+  std::unique_ptr<ClipboardPanel> m_clipboardPanel;
+  // Shelf file-staging state.
+  std::filesystem::path m_shelfDir; // ~/.local/share/noctalia/shelf/
+  std::vector<std::string> m_shelfFiles; // staged filenames (basename only)
+  std::uint64_t m_shelfSerial = 0; // bumped when shelf dir changes
+  wl_data_offer* m_dragOffer = nullptr; // offer for the current in-progress drag
+  std::uint32_t m_dragSerial = 0;       // serial of the drag enter, used to re-accept on motion
+  std::atomic<bool> m_shelfRefreshNeeded{false}; // set by DND/paste threads; consumed on main thread
+  std::shared_ptr<bool> m_shelfAlive = std::make_shared<bool>(true); // guards detached shelf-import threads
 };

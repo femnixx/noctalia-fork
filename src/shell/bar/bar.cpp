@@ -1,5 +1,12 @@
 #include "shell/bar/bar.h"
 
+#include <cctype>
+#include <cstdlib>
+#include <array>
+#include <fstream>
+#include <map>
+#include <sstream>
+
 #include "compositors/compositor_platform.h"
 #include "config/config_service.h"
 #include "core/deferred_call.h"
@@ -12,6 +19,7 @@
 #include "ipc/ipc_service.h"
 #include "render/render_context.h"
 #include "render/scene/input_area.h"
+#include "ui/controls/image.h"
 #include "shell/bar/bar_corner_shape.h"
 #include "shell/bar/bar_reserved_zone.h"
 #include "shell/bar/widget.h"
@@ -19,23 +27,48 @@
 #include "shell/bar/widgets/plugin_widget.h"
 #include "shell/bar/widgets/taskbar_widget.h"
 #include "shell/bar/widgets/tray_widget.h"
+#include "dbus/upower/upower_service.h"
+#include "dbus/mpris/mpris_service.h"
+#include "dbus/mpris/mpris_art.h"
+#include "dbus/bluetooth/bluetooth_service.h"
+#include "system/system_monitor_service.h"
+#include "notification/notification_manager.h"
+#include "pipewire/pipewire_service.h"
+#include "render/scene/input_area.h"
+#include "system/brightness_service.h"
+#include "system/weather_service.h"
+#include "time/time_format.h"
 #include "shell/panel/panel_manager.h"
 #include "shell/tooltip/tooltip_manager.h"
 #include "shell/tooltip/tooltip_placement.h"
 #include "shell/wayland/layer_shell.h"
+#include "shell/wayland/clipboard_service.h"
+#include "i18n/i18n.h"
 #include "ui/builders.h"
 #include "ui/palette.h"
+#include "ui/popup_parent.h"
+#include "ui/controls/context_menu_popup.h"
 #include "ui/style.h"
 #include "ui/surface_shadow.h"
 #include "util/string_utils.h"
 #include "wayland/wayland_connection.h"
 
 #include <algorithm>
+#include <atomic>
+#include <array>
 #include <cerrno>
 #include <cmath>
+#include <chrono>
+#include <ctime>
+#include <fstream>
+#include <format>
 #include <linux/input-event-codes.h>
 #include <optional>
 #include <ranges>
+#include <fcntl.h>
+#include <poll.h>
+#include <thread>
+#include <unistd.h>
 #include <unordered_set>
 #include <wayland-client-core.h>
 #include <wayland-client-protocol.h>
@@ -47,6 +80,54 @@ namespace {
   constexpr std::chrono::milliseconds kWorkspacePeekHold{450};
   constexpr std::int32_t kAutoHideTriggerPx = 3;
   constexpr float kAutoHideSlideExtraPx = 4.0F;
+
+  // Dynamic notch geometry (logical pixels).
+  constexpr float kNotchCollapsedWidth = 210.0F;
+  constexpr float kNotchCollapsedHeight = 34.0F;
+  constexpr float kNotchExpandedWidth = 1020.0F;
+  constexpr float kNotchExpandedHeight = 330.0F;
+  // Damped spring physics for notch expand/collapse (crisp bounce, ~280ms settle).
+  constexpr float kNotchSpringStiffness = 170.0F;
+  constexpr float kNotchSpringDampingRatio = 0.72F;
+  constexpr std::chrono::milliseconds kNotchSpringDurationMs{280};
+  constexpr std::chrono::milliseconds kNotchCollapseDelayMs{250};
+  // Leave events within this window after expansion starts are ignored: Niri's
+  // Wayland buffer-resize wl_pointer::leave must not cancel a fresh expansion.
+  constexpr std::chrono::milliseconds kNotchLeaveGuardMs{350};
+  // Top concave ear radius; the bottom corner radius interpolates collapsed -> expanded.
+  constexpr float kNotchTopEarRadius = 12.0F;
+  constexpr float kNotchBottomRadiusCollapsed = 16.0F;
+  constexpr float kNotchBottomRadiusExpanded = 26.0F;
+
+  // Phase 2 dashboard palette (rgbHex only — never rgba with hex).
+  constexpr Color kNotchBg = rgbHex(0x000000);        // main notch silhouette
+  constexpr Color kNotchCard = rgbHex(0x141416);      // bento cards
+  constexpr Color kNotchPill = rgbHex(0x222225);      // active tab pill & hover surfaces
+  constexpr Color kNotchHairline = rgbHex(0x2B2B2F);  // dividers & card borders
+  constexpr Color kNotchText = rgbHex(0xFFFFFF);      // primary text & active icons
+  constexpr Color kNotchTextMuted = rgbHex(0x8E8E93); // secondary text & inactive icons
+  constexpr Color kNotchAccent = rgbHex(0xA6B5FF);    // accent highlight
+  constexpr Color kNotchBatteryGreen = rgbHex(0x30D158);
+
+  // Dashboard geometry (logical pixels, expanded 1020x330).
+  constexpr float kNotchDashW = 1020.0F;
+  constexpr float kNotchDashH = 330.0F;
+  constexpr float kNotchTabX0 = 20.0F;
+  constexpr float kNotchTabStep = 48.0F;
+  constexpr float kNotchTabPill = 44.0F;
+  constexpr float kNotchTabPillRadius = 10.0F;
+  constexpr float kNotchTabGlyphSize = 20.0F;
+  constexpr float kNotchTabLabelSize = 13.0F;
+  constexpr float kNotchHeaderY = 14.0F;
+  constexpr float kNotchHeaderH = 54.0F;
+  constexpr float kNotchUtilY = 66.0F;
+  constexpr float kNotchUtilH = 30.0F;
+  constexpr float kNotchContentX = 18.0F;
+  constexpr float kNotchContentY = 104.0F;
+  constexpr float kNotchContentW = 984.0F;
+  constexpr float kNotchContentH = 204.0F;
+  constexpr std::size_t kNotchNavTabCount = 6; // top-row nav tabs (Home..Notes)
+  constexpr std::size_t kNotchTabCount = 13;   // total tab containers (0..12)
 
   std::string activeWorkspaceId(const std::vector<Workspace>& workspaces) {
     for (const auto& workspace : workspaces) {
@@ -1095,6 +1176,8 @@ namespace {
                   break;
                 }
               }
+
+
             }
           }
           if (visibleMember != nullptr) {
@@ -1542,6 +1625,13 @@ bool Bar::initialize(const BarServices& services) {
   m_httpClient = services.httpClient;
   m_weatherService = services.weather;
   m_renderContext = services.renderContext;
+  m_asyncTextures = services.asyncTextures;
+  if (m_renderContext != nullptr) {
+    m_notchSinkPopup = std::make_unique<ContextMenuPopup>(m_platform->wayland(), *m_renderContext);
+    m_notchSourcePopup = std::make_unique<ContextMenuPopup>(m_platform->wayland(), *m_renderContext);
+    m_notchBluetoothPopup = std::make_unique<ContextMenuPopup>(m_platform->wayland(), *m_renderContext);
+    m_notchConvertPopup = std::make_unique<ContextMenuPopup>(m_platform->wayland(), *m_renderContext);
+  }
   m_nightLight = services.nightLight;
   m_themeService = services.theme;
   m_bluetooth = services.bluetooth;
@@ -1551,6 +1641,17 @@ bool Bar::initialize(const BarServices& services) {
   m_fileWatcher = services.fileWatcher;
   m_screenshots = services.screenshots;
   m_scriptApi = services.scriptApi;
+
+  // Shelf staging directory: ~/.local/share/noctalia/shelf/
+  if (const char* xdgData = std::getenv("XDG_DATA_HOME"); xdgData != nullptr && *xdgData != '\0') {
+    m_shelfDir = std::filesystem::path(xdgData) / "noctalia" / "shelf";
+  } else if (const char* home = std::getenv("HOME"); home != nullptr) {
+    m_shelfDir = std::filesystem::path(home) / ".local" / "share" / "noctalia" / "shelf";
+  } else {
+    m_shelfDir = "/tmp/noctalia-shelf";
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(m_shelfDir, ec);
 
   m_widgetFactory = std::make_unique<WidgetFactory>(services);
 
@@ -1571,6 +1672,19 @@ bool Bar::initialize(const BarServices& services) {
       },
       "bar"
   );
+
+  // Route Wayland wl_data_device drag-and-drop events onto the notch surface so files dragged
+  // from a file manager onto the bar are staged into the Shelf tab.
+  {
+    std::weak_ptr<bool> guard = m_shelfAlive;
+    m_platform->wayland().setDataDeviceEventCallback(
+        [this, guard](const WaylandSeat::DataDeviceEventInfo& info) {
+          if (auto g = guard.lock(); g) {
+            this->handleNotchDataDeviceEvent(
+                info.surface, static_cast<ShelfDragEvent>(info.type), info.offer, info.serial, info.sx, info.sy);
+          }
+        });
+  }
 
   return true;
 }
@@ -2090,9 +2204,11 @@ void Bar::syncBarExclusiveZone(BarInstance& instance) {
   if (instance.surface == nullptr || m_config == nullptr) {
     return;
   }
-  const std::int32_t zone = shouldReserveExclusiveZone(instance)
-      ? reservedBarExclusiveZone(instance.barConfig, m_config->config().shell.shadow)
-      : 0;
+  const std::int32_t zone = instance.isNotchMode
+      ? -1
+      : (shouldReserveExclusiveZone(instance) ? reservedBarExclusiveZone(instance.barConfig,
+                                                                          m_config->config().shell.shadow)
+                                              : 0);
   instance.surface->setExclusiveZone(zone);
 }
 
@@ -2494,9 +2610,19 @@ void Bar::createInstance(const WaylandOutput& output, std::size_t barIndex, cons
   instance->outputLogicalHeight = output.effectiveLogicalHeight();
   instance->barConfig = barConfig;
   instance->barIndex = barIndex;
+  instance->isNotchMode = barConfig.dynamicNotch;
 
-  const auto anchor = positionToAnchor(barConfig.position);
-  const auto surfaceSpec = computeBarSurfaceSpec(barConfig, m_config->config().shell.shadow);
+  const auto anchor = instance->isNotchMode ? LayerShellAnchor::Top : positionToAnchor(barConfig.position);
+  BarSurfaceSpec surfaceSpec{};
+  if (instance->isNotchMode) {
+    // Notch surfaces anchor to Top alone so wlr-layer-shell never clamps
+    // requestSize() width: no Left/Right anchors, zero margins, exclusiveZone = -1.
+    surfaceSpec.surfaceWidth = static_cast<std::uint32_t>(kNotchCollapsedWidth);
+    surfaceSpec.surfaceHeight = static_cast<std::uint32_t>(kNotchCollapsedHeight);
+    surfaceSpec.exclusiveZone = -1;
+  } else {
+    surfaceSpec = computeBarSurfaceSpec(barConfig, m_config->config().shell.shadow);
+  }
 
   kLog.info(
       "creating #{} \"{}\" on {} ({}), thickness={} position={} reserve_space={} exclusive_zone={}", barIndex,
@@ -3275,7 +3401,8 @@ bool Bar::widgetsWantSecondTicks(const std::vector<std::unique_ptr<Widget>>& wid
 }
 
 bool Bar::instanceWantsSecondTicks(const BarInstance& instance) {
-  return widgetsWantSecondTicks(instance.startWidgets)
+  return instance.isNotchMode
+      || widgetsWantSecondTicks(instance.startWidgets)
       || widgetsWantSecondTicks(instance.centerWidgets)
       || widgetsWantSecondTicks(instance.endWidgets);
 }
@@ -3303,6 +3430,14 @@ void Bar::syncBarAutoHideInputRegion(BarInstance& instance) const {
   }
   const int surfW = static_cast<int>(instance.surface->width());
   const int surfH = static_cast<int>(instance.surface->height());
+  if (instance.isNotchMode) {
+    // The whole notch surface is interactive: the collapsed pill covers the 210x34
+    // surface, and once expanded the surface must keep receiving pointer events so
+    // inner buttons can be clicked.
+    instance.clickThroughInputRegion.reset();
+    instance.surface->setInputRegion({InputRect{0, 0, surfW, surfH}});
+    return;
+  }
   if (!instanceAcceptsPointerInput(instance)) {
     instance.clickThroughInputRegion.reset();
     instance.surface->setInputRegion({});
@@ -3480,6 +3615,13 @@ void Bar::buildScene(BarInstance& instance, std::uint32_t width, std::uint32_t h
   if (m_renderContext == nullptr || instance.surface == nullptr) {
     return;
   }
+
+  if (instance.isNotchMode) {
+    kLog.info("notch configure: logical={}x{}", width, height);
+    buildNotchScene(instance, width, height);
+    return;
+  }
+
   Renderer& renderer = instance.surface->renderTarget().renderer();
 
   const auto w = static_cast<float>(width);
@@ -3688,7 +3830,5115 @@ void Bar::buildScene(BarInstance& instance, std::uint32_t width, std::uint32_t h
   syncBarSurfaceChrome(instance);
 }
 
+// ---------------------------------------------------------------------------
+// Dynamic notch (phase 1): minimal jet-black shell with spring-animated expand
+// (210x34 <-> 1600x460). No tabs, cards, or complex widgets yet.
+// ---------------------------------------------------------------------------
+
+void Bar::buildNotchScene(BarInstance& instance, std::uint32_t width, std::uint32_t height) {
+  uiAssertNotRendering("Bar::buildNotchScene");
+  if (m_renderContext == nullptr || instance.surface == nullptr) {
+    return;
+  }
+  Renderer& renderer = instance.surface->renderTarget().renderer();
+  const float w = static_cast<float>(width);
+  const float h = static_cast<float>(height);
+
+  if (instance.sceneRoot == nullptr) {
+    instance.sceneRoot = ui::node({});
+    instance.sceneRoot->setAnimationManager(&instance.animations);
+    instance.sceneRoot->setSize(w, h);
+
+    // Synchronized BarConcaveShape silhouette: jet-black fill, hairline border,
+    // 12px outward concave top ears, interpolated bottom corner radius.
+    instance.notchBackground = static_cast<Box*>(instance.sceneRoot->addChild(ui::box({})));
+
+    // Collapsed root: centered pill row (music glyph left, 5-dot visualizer right).
+    auto collapsedRoot = ui::node({});
+    instance.notchCollapsedRoot = collapsedRoot.get();
+    instance.sceneRoot->addChild(std::move(collapsedRoot));
+    auto musicGlyph = ui::glyph(
+        {.glyph = "music", .glyphSize = 20.0F, .color = ColorSpec{.fixed = rgbHex(0xFFFFFF)}});
+    instance.notchCollapsedRoot->addChild(std::move(musicGlyph));
+    for (int i = 0; i < 5; ++i) {
+      auto dot = ui::box({});
+      dot->setStyle(RoundedRectStyle{.fill = rgbHex(0x8E8E93), .radius = Radii(2.0F), .softness = 0.0F});
+      instance.notchCollapsedRoot->addChild(std::move(dot));
+    }
+
+    // Expanded root: the 6-tab jet-black dashboard (faded in by notchProgress).
+    auto expandedRoot = ui::node({.clipChildren = true});
+    instance.notchExpandedRoot = expandedRoot.get();
+    instance.sceneRoot->addChild(std::move(expandedRoot));
+    buildNotchDashboard(instance);
+
+    // Input area covering the 210x34 collapsed pill: enter/click expands.
+    auto pill = ui::inputArea(
+        {
+            .onEnter = [inst = &instance, this](const InputArea::PointerData&) {
+              if (inst != nullptr && inst->surface != nullptr) {
+                animateNotchExpand(*inst, true);
+              }
+            },
+            .onClick = [inst = &instance, this](const InputArea::PointerData&) {
+              if (inst != nullptr && inst->surface != nullptr) {
+                animateNotchExpand(*inst, true);
+              }
+            },
+        });
+    instance.notchPillInput = static_cast<InputArea*>(instance.sceneRoot->addChild(std::move(pill)));
+
+    instance.inputDispatcher.setSceneRoot(instance.sceneRoot.get());
+    instance.inputDispatcher.setHoverChangeCallback([this, inst = &instance](InputArea* /*old*/,
+                                                                             InputArea* next) {
+      if (next != nullptr) {
+        next->setTooltipPlacement(tooltipPlacementAwayFromEdge(inst->barConfig.position));
+      }
+      TooltipManager::instance().onBarHoverChange(tooltipAreaForHover(*inst, next),
+                                                  inst->surface->layerSurface(), inst->output);
+    });
+  }
+
+  instance.sceneRoot->setSize(w, h);
+  instance.surface->setSceneRoot(instance.sceneRoot.get());
+  recomputeNotchGeometry(instance);
+  layoutNotchContent(instance, renderer);
+}
+
+void Bar::recomputeNotchGeometry(BarInstance& instance) {
+  const float p = std::clamp(instance.notchProgress, 0.0F, 1.0F);
+  instance.notchCurrentWidth =
+      kNotchCollapsedWidth + p * (kNotchExpandedWidth - kNotchCollapsedWidth);
+  instance.notchCurrentHeight =
+      kNotchCollapsedHeight + p * (kNotchExpandedHeight - kNotchCollapsedHeight);
+  const float w = instance.notchCurrentWidth;
+  const float h = instance.notchCurrentHeight;
+
+  const bool collapsed = p <= 0.05F;
+  if (instance.notchCollapsedRoot != nullptr) {
+    instance.notchCollapsedRoot->setVisible(collapsed);
+  }
+  if (instance.notchExpandedRoot != nullptr) {
+    instance.notchExpandedRoot->setVisible(!collapsed);
+    if (!collapsed) {
+      instance.notchExpandedRoot->setOpacity(p);
+    }
+  }
+
+  // Background silhouette resized to the exact interpolated currentSize every frame.
+  if (instance.notchBackground != nullptr) {
+    const float bottomRadius = kNotchBottomRadiusCollapsed
+        + p * (kNotchBottomRadiusExpanded - kNotchBottomRadiusCollapsed);
+    RoundedRectStyle style;
+    style.fill = rgbHex(0x000000);
+    style.border = rgbHex(0x2B2B2F);
+    style.borderWidth = 1.0F;
+    style.fillMode = FillMode::Solid;
+    style.softness = 0.0F;
+    style.corners = {CornerShape::Concave, CornerShape::Concave, CornerShape::Convex,
+                     CornerShape::Convex};
+    style.logicalInset = {0.0F, kNotchTopEarRadius, 0.0F, 0.0F};
+    style.radius = Radii{kNotchTopEarRadius, kNotchTopEarRadius, bottomRadius, bottomRadius};
+    instance.notchBackground->setStyle(style);
+    instance.notchBackground->setPosition(0.0F, 0.0F);
+    instance.notchBackground->setSize(w, h);
+  }
+
+  if (instance.notchCollapsedRoot != nullptr) {
+    instance.notchCollapsedRoot->setPosition(0.0F, 0.0F);
+    instance.notchCollapsedRoot->setSize(w, h);
+  }
+  if (instance.notchExpandedRoot != nullptr) {
+    instance.notchExpandedRoot->setPosition(0.0F, 0.0F);
+    instance.notchExpandedRoot->setSize(w, h);
+  }
+  if (instance.notchPillInput != nullptr) {
+    // When expanded, the collapsed-pill input area would sit on top of the expanded
+    // content (including the top-right action buttons) and swallow pointer events.
+    // Hide it when expanded; it's only needed when collapsed to re-open the notch.
+    instance.notchPillInput->setVisible(collapsed);
+    if (collapsed) {
+      instance.notchPillInput->setPosition(0.0F, 0.0F);
+      instance.notchPillInput->setSize(kNotchCollapsedWidth, kNotchCollapsedHeight);
+    }
+  }
+}
+
+void Bar::layoutNotchContent(BarInstance& instance, Renderer& renderer) {
+  if (!instance.isNotchMode || instance.surface == nullptr) {
+    return;
+  }
+  recomputeNotchGeometry(instance);
+  const float w = instance.notchCurrentWidth;
+  const float h = instance.notchCurrentHeight;
+
+  if (instance.notchProgress <= 0.05F && instance.notchCollapsedRoot != nullptr
+      && !instance.notchCollapsedRoot->children().empty()) {
+    const float pillX = 14.0F;
+    if (auto* glyph = dynamic_cast<Glyph*>(instance.notchCollapsedRoot->children()[0].get())) {
+      glyph->measure(renderer);
+      glyph->setPosition(pillX, (h - glyph->height()) * 0.5F);
+    }
+    const float dotSize = 4.0F;
+    const float dotGap = 8.0F;
+    const float dotsW = 5.0F * dotSize + 4.0F * dotGap;
+    const float dotsX = std::max(pillX + 60.0F, w - 14.0F - dotsW);
+    for (std::size_t i = 1; i < instance.notchCollapsedRoot->children().size() && i <= 5; ++i) {
+      auto* dot = dynamic_cast<Box*>(instance.notchCollapsedRoot->children()[i].get());
+      if (dot == nullptr) {
+        continue;
+      }
+      dot->setPosition(dotsX + static_cast<float>(i - 1) * (dotSize + dotGap),
+                       (h - dotSize) * 0.5F);
+      dot->setSize(dotSize, dotSize);
+    }
+  }
+
+  if (instance.notchProgress > 0.05F && instance.notchExpandedRoot != nullptr) {
+    layoutNotchDashboard(instance, renderer, w, h);
+  }
+}
+
+void Bar::setNotchActiveTab(BarInstance& instance, std::size_t tab) {
+  if (tab >= kNotchTabCount) {
+    return;
+  }
+  instance.notchActiveTab = tab;
+  auto& d = instance.notchDashboard;
+  // Top-row nav tabs: pill/glyph/label only exist for indices 0..kNotchNavTabCount-1.
+  for (std::size_t i = 0; i < kNotchNavTabCount; ++i) {
+    const bool active = (i == tab);
+    if (d.tabPills[i] != nullptr) {
+      d.tabPills[i]->setVisible(active);
+    }
+    if (d.tabGlyphs[i] != nullptr) {
+      d.tabGlyphs[i]->setColor(ColorSpec{.fixed = active ? kNotchText : kNotchTextMuted});
+    }
+    if (d.tabLabels[i] != nullptr) {
+      d.tabLabels[i]->setVisible(active);
+    }
+  }
+  // All tab containers (0..12): show only the active one.
+  for (std::size_t i = 0; i < kNotchTabCount; ++i) {
+    if (d.tabs[i] != nullptr) {
+      d.tabs[i]->setVisible(i == tab);
+    }
+  }
+}
+
+namespace {
+
+InputArea::PointerCallback notchVoidClick(std::function<void()> cb) {
+  return [cb = std::move(cb)](const InputArea::PointerData&) {
+    if (cb) {
+      cb();
+    }
+  };
+}
+
+// Colored, clickable icon built from a Glyph (exact color control) over an InputArea.
+Glyph* notchIcon(Node* parent, float x, float y, float size, const std::string& glyphName, Color color,
+                 std::function<void()> onClick = nullptr) {
+  auto g = ui::glyph({.glyph = glyphName, .glyphSize = size, .color = ColorSpec{.fixed = color}});
+  auto* glyph = g.get();
+  glyph->setPosition(x, y);
+  parent->addChild(std::move(g));
+  if (onClick != nullptr) {
+    auto cb = std::move(onClick);
+    auto area = ui::inputArea({.x = x, .y = y, .width = size, .height = size,
+                               .onClick = notchVoidClick(std::move(cb))});
+    parent->addChild(std::move(area));
+  }
+  return glyph;
+}
+
+// Recursively measure every Label/Glyph in a subtree so they have non-zero
+// bounds (they are positioned absolutely by build time, but never sized until
+// measured). Plain nodes/boxes/sliders carry explicit sizes and are skipped.
+static void measureTextAndGlyphs(Node* node, Renderer& renderer) {
+  if (auto* label = dynamic_cast<Label*>(node)) {
+    label->measure(renderer);
+  }
+  if (auto* glyph = dynamic_cast<Glyph*>(node)) {
+    glyph->measure(renderer);
+  }
+  for (auto& child : node->children()) {
+    measureTextAndGlyphs(child.get(), renderer);
+  }
+}
+
+std::string formatFileSize(const std::filesystem::path& p) {
+  std::error_code ec;
+  const auto fsize = std::filesystem::file_size(p, ec);
+  if (ec) {
+    return "0 B";
+  }
+  const double mb = static_cast<double>(fsize) / (1024.0 * 1024.0);
+  if (mb >= 1.0) {
+    return std::format("{:.1f} MB", mb);
+  }
+  const double kb = static_cast<double>(fsize) / 1024.0;
+  if (kb >= 1.0) {
+    return std::format("{:.1f} KB", kb);
+  }
+  return std::format("{} B", fsize);
+}
+
+std::string shellQuote(const std::string& s) {
+  std::string out = "'";
+  for (char c : s) {
+    if (c == '\'') {
+      out += "'\\''";
+    } else {
+      out += c;
+    }
+  }
+  out += "'";
+  return out;
+}
+
+} // namespace
+
+void Bar::buildNotchDashboard(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  Node* root = instance.notchExpandedRoot;
+
+  // ---------- Header row (y=14, h=54) ----------
+  auto* header = root->addChild(ui::node({}));
+  d.headerRoot = header;
+
+  static constexpr const char* kTabGlyphs[kNotchNavTabCount] = {"home", "music", "clipboard", "bell", "folder", "file-text"};
+  static constexpr const char* kTabLabels[kNotchNavTabCount] = {"Home", "Music", "Clipboard", "Alerts", "Shelf", "Notes"};
+  for (std::size_t i = 0; i < kNotchNavTabCount; ++i) {
+    const float tabX = kNotchTabX0 + static_cast<float>(i) * kNotchTabStep;
+    auto tab = ui::node({});
+    auto pill = ui::box({.fill = ColorSpec{.fixed = kNotchPill}, .radius = kNotchTabPillRadius,
+                         .width = kNotchTabPill, .height = kNotchTabPill});
+    pill->setPosition(tabX, kNotchHeaderY);
+    pill->setVisible(false);
+    d.tabPills[i] = static_cast<Box*>(tab->addChild(std::move(pill)));
+    auto hoverPill = ui::box({.fill = ColorSpec{.fixed = kNotchPill}, .radius = kNotchTabPillRadius,
+                              .width = kNotchTabPill, .height = kNotchTabPill});
+    hoverPill->setPosition(tabX, kNotchHeaderY);
+    hoverPill->setVisible(false);
+    d.tabHoverPills[i] = static_cast<Box*>(tab->addChild(std::move(hoverPill)));
+    auto glyph = ui::glyph({.glyph = kTabGlyphs[i], .glyphSize = kNotchTabGlyphSize,
+                            .color = ColorSpec{.fixed = kNotchTextMuted}});
+    d.tabGlyphs[i] = static_cast<Glyph*>(tab->addChild(std::move(glyph)));
+    auto label = ui::label({.text = kTabLabels[i], .fontSize = kNotchTabLabelSize,
+                            .fontWeight = FontWeight::Medium, .color = ColorSpec{.fixed = kNotchText},
+                            .textAlign = TextAlign::Center, .visible = false});
+    d.tabLabels[i] = static_cast<Label*>(tab->addChild(std::move(label)));
+    auto tabClick = [this, inst = &instance, i] {
+      if (inst != nullptr) {
+        inst->notchDashboard.notchActiveUtility = (std::size_t)-1; // clear utility highlight
+        setNotchActiveTab(*inst, i);
+      }
+    };
+    auto area = ui::inputArea({.x = tabX, .y = kNotchHeaderY, .width = kNotchTabPill, .height = kNotchTabPill,
+                               .onEnter = [this, inst = &instance, i](const InputArea::PointerData&) {
+                                 if (inst != nullptr) {
+                                   animateNotchHoverPill(*inst, inst->notchDashboard.tabHoverPills[i], true);
+                                 }
+                               },
+                               .onLeave = [this, inst = &instance, i]() {
+                                 if (inst != nullptr) {
+                                   animateNotchHoverPill(*inst, inst->notchDashboard.tabHoverPills[i], false);
+                                 }
+                               },
+                               .onClick = notchVoidClick(std::move(tabClick))});
+    tab->addChild(std::move(area));
+    header->addChild(std::move(tab));
+  }
+
+  // Header right: date & clock (x=1212), battery, 5-action capsule (radius 20).
+  d.headerClock = static_cast<Label*>(
+      header->addChild(std::move(ui::label({.text = "Sat 28 Nov   11:21 AM", .fontSize = 14.0F,
+                                            .fontWeight = FontWeight::Medium, .color = ColorSpec{.fixed = kNotchText}}))));
+  d.headerBatteryGlyph = notchIcon(header, 0.0F, 0.0F, 20.0F, "battery-4", kNotchBatteryGreen, nullptr);
+  d.headerBatteryPct = static_cast<Label*>(
+      header->addChild(std::move(ui::label({.text = "78%", .fontSize = 14.0F, .fontWeight = FontWeight::Medium,
+                                            .color = ColorSpec{.fixed = kNotchText}}))));
+
+  // 5-action capsule: #141416 pill, radius 20.
+  const float capX = 1360.0F;
+  const float capY = 21.0F;
+  const float capW = 212.0F;
+  const float capH = 40.0F;
+  auto capsule = ui::box({.fill = ColorSpec{.fixed = kNotchCard}, .radius = 20.0F,
+                          .width = capW, .height = capH});
+  capsule->setPosition(capX, capY);
+  d.headerActionCapsule = static_cast<Box*>(header->addChild(std::move(capsule)));
+  static constexpr const char* kActionGlyphs[5] = {"bolt", "color-picker", "pin", "external-link", "settings"};
+  const float btnSize = 28.0F;
+  const float btnY = capY + (capH - btnSize) * 0.5F;
+  float btnX = capX + 16.0F;
+  for (std::size_t i = 0; i < 5; ++i) {
+      auto onClick = [this, inst = &instance, i] {
+      if (inst == nullptr) {
+        return;
+      }
+      auto& dash = inst->notchDashboard;
+      switch (i) {
+        case 0: { // Caffeine / keep-awake toggle
+          if (m_idleInhibitor != nullptr) {
+            bool enable = !m_idleInhibitor->enabled();
+            m_idleInhibitor->setEnabled(enable);
+            dash.notchCaffeineActive = enable;
+            kLog.info("notch action: caffeine {}", enable ? "on" : "off");
+          }
+          break;
+        }
+        case 1: { // Edit layout mode toggle
+          dash.notchEditMode = !dash.notchEditMode;
+          kLog.info("notch action: edit-layout {}", dash.notchEditMode);
+          break;
+        }
+        case 2: { // Pin / lock notch open
+          inst->notchPinned = !inst->notchPinned;
+          kLog.info("notch action: pin {}", inst->notchPinned);
+          break;
+        }
+        case 3: { // Pop-out / open Control Center
+          PanelManager::instance().togglePanel("control-center");
+          kLog.info("notch action: pop-out control-center");
+          break;
+        }
+        case 4: { // Open Settings
+          PanelManager::instance().openSettingsWindow();
+          kLog.info("notch action: settings");
+          break;
+        }
+      }
+    };
+    d.headerActionButtons[i] = notchHoverIcon(instance, header, btnX, btnY, btnSize, kActionGlyphs[i], kNotchText,
+                                              onClick, &d.headerActionActivePills[i], &d.headerActionAreas[i]);
+    btnX += btnSize + 10.0F;
+  }
+
+  // ---------- Quick-utility sub-row (y=74, h=38) ----------
+  auto* util = root->addChild(ui::node({}));
+  d.utilRoot = util;
+  // Bottom hairline border.
+  auto border = ui::box({.fill = ColorSpec{.fixed = kNotchHairline}, .width = kNotchContentW,
+                         .height = 1.0F});
+  border->setPosition(kNotchContentX, kNotchUtilY + kNotchUtilH);
+  util->addChild(std::move(border));
+  static constexpr const char* kUtilGlyphs[7] = {"calendar", "search", "volume", "bluetooth", "activity", "typography", "adjustments"};
+  const float utilBtnX0 = 20.0F;
+  const float utilBtnStep = 42.0F;
+  const float utilBtnY = 66.0F;
+  const float utilBtnW = 36.0F;
+  const float utilBtnH = 30.0F;
+  const float utilGlyphSize = 16.0F;
+  for (std::size_t i = 0; i < 7; ++i) {
+    const float bx = utilBtnX0 + static_cast<float>(i) * utilBtnStep;
+    // Pill background (#222225, radius 10), shown on hover/active.
+    auto pill = ui::box({.fill = ColorSpec{.fixed = kNotchPill}, .radius = 9.0F,
+                         .width = utilBtnW, .height = utilBtnH});
+    pill->setPosition(bx, utilBtnY);
+    pill->setVisible(i == d.notchActiveUtility);
+    d.utilPills[i] = static_cast<Box*>(util->addChild(std::move(pill)));
+    // Glyph centered in pill.
+    const float gx = bx + (utilBtnW - utilGlyphSize) * 0.5F;
+    const float gy = utilBtnY + (utilBtnH - utilGlyphSize) * 0.5F;
+    d.utilGlyphs[i] = notchIcon(util, gx, gy, utilGlyphSize, kUtilGlyphs[i], kNotchTextMuted, nullptr);
+    // Input area over the pill with animated hover feedback.
+    auto area = ui::inputArea({.x = bx, .y = utilBtnY, .width = utilBtnW, .height = utilBtnH,
+                               .onEnter = [this, inst = &instance, pill = d.utilPills[i], i](const InputArea::PointerData&) {
+                                 if (pill != nullptr && inst != nullptr
+                                     && inst->notchDashboard.notchActiveUtility != i) {
+                                   animateNotchHoverPill(*inst, pill, true);
+                                 }
+                               },
+                               .onLeave = [this, inst = &instance, pill = d.utilPills[i], i]() {
+                                 if (pill != nullptr && inst != nullptr
+                                     && inst->notchDashboard.notchActiveUtility != i) {
+                                   animateNotchHoverPill(*inst, pill, false);
+                                 }
+                               },
+                                .onClick = [this, inst = &instance, i](const InputArea::PointerData&) {
+                                  if (inst != nullptr) {
+                                    // Switch to utility tab 6+i and clear top-row nav selection.
+                                    inst->notchDashboard.notchActiveUtility = i;
+                                    setNotchActiveTab(*inst, 6 + i);
+                                  }
+                                }});
+    util->addChild(std::move(area));
+  }
+
+  // ---------- 13 tab content containers (x=18, y=104, w=984, h=204) ----------
+  for (std::size_t i = 0; i < kNotchTabCount; ++i) {
+    auto container = ui::node({.x = kNotchContentX, .y = kNotchContentY, .width = kNotchContentW,
+                               .height = kNotchContentH, .clipChildren = true});
+    container->setVisible(i == 0);
+    d.tabs[i] = static_cast<Node*>(root->addChild(std::move(container)));
+  }
+
+  // ---- Tab 0: Home ----
+  buildNotchTabHome(instance);
+
+  // ---- Tab 1: Music ----
+  buildNotchTabMusic(instance);
+
+  // ---- Tabs 2-5: lightweight shells ----
+  buildNotchTabClipboard(instance);
+  buildNotchTabAlerts(instance);
+  buildNotchTabShelf(instance);
+  buildNotchTabNotes(instance);
+
+  // ---- Tabs 6-12: utility row tabs ----
+  buildNotchTabCalendar(instance);
+  buildNotchTabSearch(instance);
+  buildNotchTabSound(instance);
+  buildNotchTabBluetooth(instance);
+  buildNotchTabSystem(instance);
+  buildNotchTabSnippets(instance);
+  buildNotchTabTools(instance);
+}
+
+void Bar::layoutNotchDashboard(BarInstance& instance, Renderer& renderer, float w, float h) {
+  auto& d = instance.notchDashboard;
+  Node* root = instance.notchExpandedRoot;
+  root->setSize(w, h);
+
+  // Sync tab visibility to the active tab.
+  setNotchActiveTab(instance, instance.notchActiveTab);
+
+  // Nav tabs: pill (52x52), 20px glyph centered, 13px label centered below.
+  for (std::size_t i = 0; i < kNotchNavTabCount; ++i) {
+    const float tabX = kNotchTabX0 + static_cast<float>(i) * kNotchTabStep;
+    if (d.tabPills[i] != nullptr) {
+      d.tabPills[i]->setPosition(tabX, kNotchHeaderY);
+      d.tabPills[i]->setSize(kNotchTabPill, kNotchTabPill);
+    }
+    if (d.tabHoverPills[i] != nullptr) {
+      d.tabHoverPills[i]->setPosition(tabX, kNotchHeaderY);
+      d.tabHoverPills[i]->setSize(kNotchTabPill, kNotchTabPill);
+    }
+    if (d.tabGlyphs[i] != nullptr) {
+      d.tabGlyphs[i]->setGlyphSize(kNotchTabGlyphSize);
+      d.tabGlyphs[i]->measure(renderer);
+      d.tabGlyphs[i]->setPosition(tabX + (kNotchTabPill - d.tabGlyphs[i]->width()) * 0.5F,
+                                  kNotchHeaderY + 6.0F);
+    }
+    if (d.tabLabels[i] != nullptr) {
+      d.tabLabels[i]->measure(renderer);
+      d.tabLabels[i]->setPosition(tabX + (kNotchTabPill - d.tabLabels[i]->width()) * 0.5F,
+                                  kNotchHeaderY + 32.0F);
+    }
+  }
+
+  // Header right: date/time (145px) | gap12 | battery% (44px) + battery-4 glyph (green) | gap12 |
+  // capsule (190x38), laid out to end flush at the right edge (x=1020), kept 18px inside.
+  const float capW = 190.0F;
+  const float capH = 38.0F;
+  const float capX = kNotchDashW - 18.0F - capW;     // 812, capsule right edge at 1002 (1020-18)
+  const float capY = kNotchHeaderY + (kNotchHeaderH - capH) * 0.5F;  // 22
+  const float clockX = capX - 12.0F - 20.0F - 44.0F - 12.0F - 145.0F;  // 739
+  const float batteryPctX = clockX + 145.0F + 12.0F;   // 896
+  const float batteryGlyphX = batteryPctX + 44.0F;     // 940
+
+  if (d.headerClock != nullptr) {
+    d.headerClock->measure(renderer);
+    d.headerClock->setPosition(clockX, 17.0F);
+  }
+  if (d.headerBatteryPct != nullptr) {
+    d.headerBatteryPct->measure(renderer);
+    d.headerBatteryPct->setPosition(batteryPctX, 17.0F);
+  }
+  if (d.headerBatteryGlyph != nullptr) {
+    d.headerBatteryGlyph->setGlyphSize(20.0F);
+    d.headerBatteryGlyph->measure(renderer);
+    d.headerBatteryGlyph->setPosition(batteryGlyphX, 17.0F);
+  }
+  if (d.headerActionCapsule != nullptr) {
+    d.headerActionCapsule->setPosition(capX, capY);
+    d.headerActionCapsule->setSize(capW, capH);
+  }
+  // 5 action buttons inside the capsule: size 22, gap 12, padded 14px from the
+  // capsule's left edge so all five fit within the 190px capsule.
+  const float btnSize = 22.0F;
+  const float btnGap = 12.0F;
+  float btnX = capX + 14.0F;
+  const float btnY = capY + (capH - btnSize) * 0.5F;
+  const float btnPad = 6.0F;
+  const float btnPillSize = btnSize + btnPad * 2.0F;
+  for (std::size_t i = 0; i < 5; ++i) {
+    if (d.headerActionButtons[i] != nullptr) {
+      d.headerActionButtons[i]->setGlyphSize(btnSize);
+      d.headerActionButtons[i]->measure(renderer);
+      d.headerActionButtons[i]->setPosition(btnX, btnY);
+    }
+    if (d.headerActionActivePills[i] != nullptr) {
+      d.headerActionActivePills[i]->setPosition(btnX - btnPad, btnY - btnPad);
+      d.headerActionActivePills[i]->setSize(btnPillSize, btnPillSize);
+      d.headerActionActivePills[i]->layout(renderer);
+    }
+    if (d.headerActionAreas[i] != nullptr) {
+      d.headerActionAreas[i]->setPosition(btnX, btnY);
+      d.headerActionAreas[i]->setSize(btnSize, btnSize);
+    }
+    btnX += btnSize + btnGap;
+  }
+
+  // Quick-utility row: position every utility button at x = 20 + i * 42, y = 66.
+  const float utilBtnX0 = 20.0F;
+  const float utilBtnStep = 42.0F;
+  const float utilBtnY = 66.0F;
+  const float utilBtnW = 36.0F;
+  const float utilBtnH = 30.0F;
+  const float utilGlyphSize = 16.0F;
+  for (std::size_t i = 0; i < 7; ++i) {
+    const float bx = utilBtnX0 + static_cast<float>(i) * utilBtnStep;
+    if (d.utilPills[i] != nullptr) {
+      d.utilPills[i]->setPosition(bx, utilBtnY);
+      d.utilPills[i]->setSize(utilBtnW, utilBtnH);
+      d.utilPills[i]->setVisible(i == d.notchActiveUtility);
+    }
+    if (d.utilGlyphs[i] != nullptr) {
+      d.utilGlyphs[i]->setGlyphSize(utilGlyphSize);
+      d.utilGlyphs[i]->measure(renderer);
+      d.utilGlyphs[i]->setPosition(bx + (utilBtnW - utilGlyphSize) * 0.5F,
+                                   utilBtnY + (utilBtnH - utilGlyphSize) * 0.5F);
+    }
+  }
+
+  // Column 3 & 4 icon positions are now owned by their Flex columns (set at build time).
+
+  // Measure all labels/glyphs in the header, utility row and the active tab so
+  // they have non-zero bounds. (Positions were fixed at build time.)
+  if (d.headerRoot != nullptr) {
+    measureTextAndGlyphs(d.headerRoot, renderer);
+  }
+  if (d.utilRoot != nullptr) {
+    measureTextAndGlyphs(d.utilRoot, renderer);
+  }
+  const std::size_t active = instance.notchActiveTab;
+  if (active < kNotchTabCount && d.tabs[active] != nullptr) {
+    measureTextAndGlyphs(d.tabs[active], renderer);
+  }
+
+  // Tab content containers sit at (18, 104, 984, 204); the Home tab's Flex row computes
+  // child positions so all 4 cards spread out side-by-side instead of stacking at (0, 0).
+  for (std::size_t i = 0; i < kNotchTabCount; ++i) {
+    if (d.tabs[i] != nullptr) {
+      d.tabs[i]->setPosition(kNotchContentX, kNotchContentY);
+      d.tabs[i]->setSize(kNotchContentW, kNotchContentH);
+    }
+  }
+  // Notes tab: lay out the quick-note input so its InputArea has non-zero hit bounds,
+  // and auto-focus it when the Notes tab is active so typing works immediately.
+  if (d.notesQuickInput != nullptr && instance.notchActiveTab == 5) {
+    d.notesQuickInput->setSize(920.0F, d.notesQuickInput->height());
+    d.notesQuickInput->layout(renderer);
+    // Ensure the layer surface commits with keyboard interactivity OnDemand so Niri
+    // routes wl_keyboard events to this surface (setKeyboardInteractivity commits internally).
+    instance.surface->setKeyboardInteractivity(LayerShellKeyboard::OnDemand);
+    instance.inputDispatcher.setFocus(d.notesQuickInput->inputArea());
+  }
+  if (d.notchHomeRow != nullptr) {
+    d.notchHomeRow->layout(renderer);
+  }
+  // Ensure Music tab sliders render at full width immediately on tab switch,
+  // not their default narrow width until first interaction.
+  if (d.musicSeek != nullptr) {
+    d.musicSeek->setSize(460.0F, d.musicSeek->height());
+    d.musicSeek->layout(renderer);
+  }
+  if (d.musicVolume != nullptr) {
+    d.musicVolume->setSize(396.0F, d.musicVolume->height());
+    d.musicVolume->layout(renderer);
+  }
+  // Ensure Sound tab master sliders render at full width immediately on tab switch.
+  if (instance.notchActiveTab == 8) {
+    if (d.soundMasterVolume != nullptr) {
+      d.soundMasterVolume->setSize(194.0F, d.soundMasterVolume->height());
+      d.soundMasterVolume->layout(renderer);
+    }
+    if (d.soundMicVolume != nullptr) {
+      d.soundMicVolume->setSize(194.0F, d.soundMicVolume->height());
+      d.soundMicVolume->layout(renderer);
+    }
+    // Lay out per-app stream sliders and mute buttons so hit-boxes are non-zero.
+    for (auto* row : d.soundStreamRows) {
+      row->layout(renderer);
+    }
+  }
+  // Lay out calendar month navigation arrows so their click hit-boxes are non-zero.
+  if (instance.notchActiveTab == 6) {
+    if (d.calPrevBtn != nullptr) d.calPrevBtn->layout(renderer);
+    if (d.calNextBtn != nullptr) d.calNextBtn->layout(renderer);
+  }
+  // Center the "No synced lyrics" label in the Music tab's lyrics card.
+  // Card is at tab-relative (684, 10), size 282x184. Center label within card (relative coords).
+  if (d.musicLyrics != nullptr && d.musicLyricsCard != nullptr) {
+    d.musicLyrics->measure(renderer);
+    d.musicLyrics->setPosition(
+        (282.0F - d.musicLyrics->width()) * 0.5F,
+        (184.0F - d.musicLyrics->height()) * 0.5F
+    );
+  }
+
+  // Lay out the MPRIS artwork images so they have explicit non-zero bounds and
+  // the ImageNode texture/frame are bound to this renderer (matches the Control
+  // Center media panel pattern). Without this the artwork renders 0x0 (dark box).
+  if (d.homeAlbumArt != nullptr) {
+    d.homeAlbumArt->setSize(76.0F, 76.0F);
+    d.homeAlbumArt->layout(renderer);
+  }
+  if (d.musicAlbumArt != nullptr) {
+    d.musicAlbumArt->setSize(164.0F, 164.0F);
+    d.musicAlbumArt->layout(renderer);
+  }
+
+  // Layout Shelf pill buttons so their InputArea hit-boxes are non-zero.
+  if (instance.notchActiveTab == 4) {
+    for (auto* btn : d.shelfPillButtons) {
+      if (btn != nullptr) {
+        btn->layout(renderer);
+      }
+    }
+  }
+  // Ensure Calendar reminder input has explicit size + non-zero hit-box for typing.
+  if (instance.notchActiveTab == 6 && d.calReminderInput != nullptr) {
+    d.calReminderInput->setSize(568.0F, 36.0F);
+    d.calReminderInput->layout(renderer);
+  }
+}
+
+// Bluetooth device-type -> Noctalia/Tabler glyph name, falling back to "bluetooth".
+inline const char* btDeviceGlyph(BluetoothDeviceKind kind) {
+  switch (kind) {
+    case BluetoothDeviceKind::Mouse:      return "mouse";
+    case BluetoothDeviceKind::Keyboard:   return "keyboard";
+    case BluetoothDeviceKind::Headphones: return "headphones";
+    case BluetoothDeviceKind::Earbuds:    return "earbuds";
+    case BluetoothDeviceKind::Speaker:    return "volume";
+    case BluetoothDeviceKind::Microphone: return "microphone";
+    default:                              return "bluetooth";
+  }
+}
+
+void Bar::updateNotchContent(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+
+  // Refresh Shelf cards when a drag-drop or paste staged new files off the main thread.
+  if (m_shelfRefreshNeeded.exchange(false) && instance.notchActiveTab == 4) {
+    shelfScan();
+    updateNotchShelf(instance);
+  }
+
+  const auto now = std::chrono::system_clock::now();
+  const auto timeT = std::chrono::system_clock::to_time_t(now);
+  std::tm tm = {};
+  localtime_r(&timeT, &tm);
+
+  // Live date & clock: "Sat 28 Nov   11:21 AM".
+  char timeBuf[64];
+  std::strftime(timeBuf, sizeof(timeBuf), "%a %d %b   %I:%M %p", &tm);
+  if (d.headerClock != nullptr) {
+    d.headerClock->setText(timeBuf);
+  }
+
+  // Live battery (UPower).
+  if (d.headerBatteryPct != nullptr || d.headerBatteryGlyph != nullptr) {
+    double pct = 0.0;
+    bool charging = false;
+    if (m_upower != nullptr) {
+      const auto& state = m_upower->state();
+      pct = state.percentage;
+      charging = (state.state == BatteryState::Charging || state.state == BatteryState::PendingCharge);
+    }
+    if (d.headerBatteryPct != nullptr) {
+      d.headerBatteryPct->setText(std::format("{:.0f}%", pct));
+    }
+    if (d.headerBatteryGlyph != nullptr) {
+      d.headerBatteryGlyph->setColor(ColorSpec{.fixed = charging ? kNotchBatteryGreen : kNotchText});
+    }
+  }
+
+  // Header action buttons: highlight active-state pills and glyphs.
+  const ColorSpec kActiveGlyphColor{.fixed = rgbHex(0xA6B5FF)};
+  const ColorSpec kActivePillFill{.fixed = rgbHex(0x222225)};
+  for (std::size_t i = 0; i < 5; ++i) {
+    bool active = false;
+    switch (i) {
+      case 0: active = d.notchCaffeineActive; break;
+      case 1: active = d.notchEditMode; break;
+      case 2: active = instance.notchPinned; break;
+      case 3: active = false; break;
+      case 4: active = false; break;
+    }
+    if (d.headerActionButtons[i] != nullptr) {
+      d.headerActionButtons[i]->setColor(active ? kActiveGlyphColor : ColorSpec{.fixed = kNotchText});
+      d.headerActionButtons[i]->measure(instance.surface->renderTarget().renderer());
+    }
+    if (d.headerActionActivePills[i] != nullptr) {
+      d.headerActionActivePills[i]->setVisible(active);
+      d.headerActionActivePills[i]->setFill(active ? kActivePillFill
+                                                   : scaleAlpha(ColorSpec{.fixed = kNotchPill}, 0.0F));
+    }
+  }
+
+  // Live weather (Home tab col 1): temperature, condition, high/low, location, glyph.
+  if ((d.homeWeatherTemp != nullptr || d.homeWeatherGlyph != nullptr) && m_weatherService != nullptr
+      && m_weatherService->hasData()) {
+    const auto& snap = m_weatherService->snapshot();
+    const auto& cur = snap.current;
+    const double temp = m_weatherService->displayTemperature(cur.temperatureC);
+    if (d.homeWeatherTemp != nullptr) {
+      d.homeWeatherTemp->setText(std::format("{:.0f}°", temp));
+    }
+    if (d.homeWeatherCondition != nullptr) {
+      d.homeWeatherCondition->setText(m_weatherService->shortDescriptionForCode(cur.weatherCode));
+    }
+    const std::string highLow = std::format("H {:.0f}°  L {:.0f}°",
+                                            m_weatherService->displayTemperature(snap.forecastDays.empty()
+                                                                                   ? cur.temperatureC
+                                                                                   : snap.forecastDays.front().temperatureMaxC),
+                                            m_weatherService->displayTemperature(snap.forecastDays.empty()
+                                                                                   ? cur.temperatureC
+                                                                                   : snap.forecastDays.front().temperatureMinC));
+    if (d.homeWeatherHighLow != nullptr) {
+      d.homeWeatherHighLow->setText(highLow);
+    }
+    if (d.homeWeatherLocation != nullptr) {
+      d.homeWeatherLocation->setText(snap.locationName.empty() ? std::string("Unknown") : snap.locationName);
+    }
+    if (d.homeWeatherGlyph != nullptr) {
+      d.homeWeatherGlyph->setGlyph(m_weatherService->glyphForCode(cur.weatherCode, cur.isDay));
+    }
+  }
+
+  // Live media (Home mini-player + Music tab): now-playing title/artist from MPRIS2.
+  // Uses effectiveArtUrl() (same as the Control Center media panel) so YouTube
+  // derives the i.ytimg.com maxresdefault thumbnail instead of a tiny/empty artUrl.
+  // Queries m_mpris live every frame so track changes, player appearance/disappearance,
+  // and playback status changes are reflected with zero restart required.
+  std::string mediaTitle, mediaArtist, mediaArtUrl, mediaAlbum, mediaPlayerIdentity;
+  bool hasActiveSession = false; // player exists, Playing/Paused, and non-empty title
+  if (m_mpris != nullptr) {
+    const auto& players = m_mpris->players();
+    for (const auto& [busName, info] : players) {
+      if (!info.title.empty()
+          && (info.playbackStatus == "Playing" || info.playbackStatus == "Paused")) {
+        mediaTitle = info.title;
+        mediaArtist = joinedArtists(info.artists);
+        mediaArtUrl = mpris::effectiveArtUrl(info);
+        mediaAlbum = info.album;
+        mediaPlayerIdentity = info.identity;
+        hasActiveSession = true;
+        break;
+      }
+    }
+  }
+  if (d.homeMediaTitle != nullptr && !mediaTitle.empty()) {
+    d.homeMediaTitle->setText(mediaTitle);
+  }
+  if (d.homeMediaArtist != nullptr && !mediaArtist.empty()) {
+    d.homeMediaArtist->setText(mediaArtist);
+  }
+  if (d.homeMediaAlbum != nullptr) {
+    // Home Column 2 Album line: show the real album when present, otherwise the active
+    // player identity (Waterfox / Brave / Firefox ...), and hide entirely when both are
+    // empty so the "Album · Track" placeholder never leaks through. When the album line is
+    // hidden, shift the title/artist down so the text block stays centered beside the art.
+    const bool showAlbum = !mediaAlbum.empty() || !mediaPlayerIdentity.empty();
+    if (showAlbum) {
+      d.homeMediaAlbum->setText(!mediaAlbum.empty() ? mediaAlbum : mediaPlayerIdentity);
+      d.homeMediaAlbum->setVisible(true);
+      d.homeMediaTitle->setPosition(104.0F, 26.0F);
+      d.homeMediaArtist->setPosition(104.0F, 48.0F);
+      d.homeMediaAlbum->setPosition(104.0F, 70.0F);
+    } else {
+      d.homeMediaAlbum->setVisible(false);
+      d.homeMediaTitle->setPosition(104.0F, 32.0F);
+      d.homeMediaArtist->setPosition(104.0F, 54.0F);
+    }
+  }
+  if (d.musicTitle != nullptr && !mediaTitle.empty()) {
+    d.musicTitle->setText(mediaTitle);
+  }
+  if (d.musicArtist != nullptr && !mediaArtist.empty()) {
+    d.musicArtist->setText(mediaArtist);
+  }
+  // Music tab Album Name: show the real album when present, otherwise the active
+  // player identity (YouTube / Brave / Firefox ...), and hide entirely when both
+  // are empty so the "Album Name" placeholder never leaks through.
+  if (d.musicAlbum != nullptr) {
+    if (!mediaAlbum.empty()) {
+      d.musicAlbum->setText(mediaAlbum);
+      d.musicAlbum->setVisible(true);
+    } else if (!mediaPlayerIdentity.empty()) {
+      d.musicAlbum->setText(mediaPlayerIdentity);
+      d.musicAlbum->setVisible(true);
+    } else {
+      d.musicAlbum->setVisible(false);
+    }
+  }
+
+  // Live MPRIS album art for Home (76x76) and Music (164x164) tabs.
+  Renderer& notchRenderer = instance.surface->renderTarget().renderer();
+  auto loadNotchArt = [this, &notchRenderer](Image* artImg, const std::string& artUrl,
+                                             std::string& lastArtUrl, int targetPx) {
+    if (artImg == nullptr) return;
+    if (artUrl == lastArtUrl && artImg->hasImage()) return;
+    if (artUrl.empty()) {
+      if (lastArtUrl != artUrl) {
+        lastArtUrl = artUrl;
+        artImg->clear(notchRenderer);
+        artImg->setVisible(false);
+      }
+      return;
+    }
+    const std::string artPath = mpris::resolveArtworkSource(
+        m_httpClient, m_pendingArtDownloads, artUrl,
+        [this] { /* request redraw via caller */ }, m_aliveGuard
+    );
+    if (!artPath.empty()) {
+      if (artImg->setSourceFile(notchRenderer, artPath, targetPx, true, true)) {
+        lastArtUrl = artUrl;          // Only cache after successful load
+        artImg->setVisible(true);
+      } else {
+        artImg->clear(notchRenderer);
+        lastArtUrl.clear();           // Don't cache failed load
+      }
+    } else {
+      artImg->clear(notchRenderer);   // Download still pending; keep trying
+      lastArtUrl.clear();
+    }
+  };
+
+  if (d.homeAlbumArt != nullptr) {
+    loadNotchArt(d.homeAlbumArt, mediaArtUrl, m_lastHomeArtUrl, 76);
+  }
+  if (d.musicAlbumArt != nullptr) {
+    loadNotchArt(d.musicAlbumArt, mediaArtUrl, m_lastMusicArtUrl, 164);
+  }
+  // Live sync for Music tab: seek, elapsed/remaining, play/pause, volume.
+  const bool musicTabOpen = instance.notchActiveTab == 1;
+  if (m_mpris != nullptr) {
+    auto ap = m_mpris->activePlayer();
+    if (ap.has_value()) {
+      // Throttle MPRIS position refresh to once per second (async over D-Bus), polling even when
+      // Paused so opening the notch while paused immediately fetches the current Position.
+      const auto refreshNow = std::chrono::steady_clock::now();
+      if (d.lastMprisPositionRefresh == std::chrono::steady_clock::time_point{}
+          || refreshNow - d.lastMprisPositionRefresh >= std::chrono::milliseconds(1000)) {
+        m_mpris->refreshPlayerPosition(ap->busName, true);
+        d.lastMprisPositionRefresh = refreshNow;
+      }
+      // Browsers such as Waterfox/Firefox emit Metadata in stages: mpris:length may be 0 on the
+      // first signal and only resolve once the stream duration is known. When we have a title but
+      // no length yet, re-query Metadata over D-Bus so the duration populates reliably.
+      if (musicTabOpen && ap->lengthUs <= 0 && !ap->title.empty()) {
+        if (d.lastMusicMetadataRefresh == std::chrono::steady_clock::time_point{}
+            || refreshNow - d.lastMusicMetadataRefresh >= std::chrono::milliseconds(1000)) {
+          m_mpris->refreshPlayerMetadata(ap->busName);
+          d.lastMusicMetadataRefresh = refreshNow;
+        }
+      }
+      // Mirror Control Center's media progress bar: read the player's raw positionUs directly
+      // (projectedPositionUs can report 0 for browsers such as Waterfox that don't keep the
+      // projection in sync), clamp to the track length, and remember the last known length so
+      // browsers that report lengthUs == 0 until metadata loads still show real progress.
+      std::int64_t livePositionUs = ap->positionUs;
+      if (ap->lengthUs > 0) {
+        livePositionUs = std::clamp<std::int64_t>(livePositionUs, 0, ap->lengthUs);
+      } else {
+        livePositionUs = std::max<std::int64_t>(0, livePositionUs);
+      }
+      std::int64_t trackLengthUs = ap->lengthUs;
+      if (trackLengthUs > 0) {
+        d.lastMusicTrackLengthUs = trackLengthUs;
+      } else if (d.lastMusicTrackLengthUs > 0) {
+        trackLengthUs = d.lastMusicTrackLengthUs;
+      }
+      const double pos = static_cast<double>(livePositionUs);
+      const double len = static_cast<double>(trackLengthUs);
+      const bool haveLength = len > 0.0;
+      const double progress = haveLength ? (pos / len) : 0.0;
+      if (d.musicSeek != nullptr && !d.musicSeek->dragging()) {
+        d.musicSeek->setValue(progress);
+      }
+      if (d.musicElapsed != nullptr) {
+        // Show elapsed (MM:SS) whenever the player reports a non-zero position, even if the
+        // duration has not resolved yet (browsers may report lengthUs == 0 while playing).
+        const int posSec = static_cast<int>(pos / 1'000'000);
+        const int posMin = posSec / 60;
+        const int posSecRem = posSec % 60;
+        d.musicElapsed->setText(std::format("{:02d}:{:02d}", posMin, posSecRem));
+      }
+      if (d.musicRemaining != nullptr && haveLength) {
+        // Only show remaining (-MM:SS) once the track length is known; avoid flashing
+        // -00:00 / negative values while lengthUs is still 0.
+        const int remSec = static_cast<int>((len - pos) / 1'000'000);
+        const int remMin = remSec / 60;
+        const int remSecRem = remSec % 60;
+        d.musicRemaining->setText(std::format("-{:02d}:{:02d}", remMin, remSecRem));
+      }
+      const bool paused = (ap->playbackStatus == "Paused" || ap->playbackStatus == "Stopped");
+      if (d.musicPlayPause != nullptr) {
+        d.musicPlayPause->setGlyph(paused ? "player-play" : "player-pause");
+      }
+      if (d.musicVolume != nullptr && !d.musicVolume->dragging()) {
+        d.musicVolume->setValue(std::clamp(ap->volume, 0.0, 1.0));
+      }
+      if (d.musicVolumeMuteGlyph != nullptr) {
+        d.musicVolumeMuteGlyph->setGlyph(ap->volume > 0.0 ? "volume" : "volume-off");
+      }
+      if (d.musicVolumePct != nullptr) {
+        d.musicVolumePct->setText(std::format("{:.0f}%", ap->volume * 100.0));
+      }
+    }
+  }
+
+  // Music tab volume fallback from system audio when no MPRIS player is active.
+  const bool mprisActive = (m_mpris != nullptr && m_mpris->activePlayer().has_value());
+  if (d.musicVolume != nullptr && m_audio != nullptr && !mprisActive && !d.musicVolume->dragging()) {
+    const auto* sink = m_audio->defaultSink();
+    if (sink != nullptr) {
+      d.musicVolume->setValue(std::clamp(static_cast<double>(sink->volume), 0.0, 1.0));
+    }
+  }
+  if (d.musicVolumeMuteGlyph != nullptr && m_audio != nullptr && !mprisActive) {
+    const auto* sink = m_audio->defaultSink();
+    const bool muted = sink != nullptr && sink->muted;
+    d.musicVolumeMuteGlyph->setGlyph(muted ? "volume-off" : "volume");
+  }
+  if (d.musicVolumePct != nullptr && m_audio != nullptr && !mprisActive) {
+    const auto* sink = m_audio->defaultSink();
+    if (sink != nullptr) {
+      d.musicVolumePct->setText(std::format("{:.0f}%", sink->volume * 100.0));
+    }
+  }
+
+  // ---- Idle state: Home Column 2 mini-player ----
+  // Hide media controls + show "Nothing Playing / Idle" when no active session;
+  // show media controls + hide idle group when a session is active.
+  const bool wantHomeIdle = !hasActiveSession;
+  if (d.homeIdleGroup != nullptr && d.homeMediaIdle != wantHomeIdle) {
+    d.homeMediaIdle = wantHomeIdle;
+    d.homeIdleGroup->setVisible(wantHomeIdle);
+    const bool showMedia = !wantHomeIdle;
+    if (d.homeAlbumArt != nullptr) d.homeAlbumArt->setVisible(showMedia);
+    if (d.homeMediaTitle != nullptr) d.homeMediaTitle->setVisible(showMedia);
+    if (d.homeMediaArtist != nullptr) d.homeMediaArtist->setVisible(showMedia);
+    if (d.homeMediaPrev != nullptr) d.homeMediaPrev->setVisible(showMedia);
+    if (d.homeMediaPlayPause != nullptr) d.homeMediaPlayPause->setVisible(showMedia);
+    if (d.homeMediaNext != nullptr) d.homeMediaNext->setVisible(showMedia);
+    if (d.homeMediaVolume != nullptr) d.homeMediaVolume->setVisible(showMedia);
+    if (d.homeMediaVolumePct != nullptr) d.homeMediaVolumePct->setVisible(showMedia);
+    if (d.homeMediaVolIcon != nullptr) d.homeMediaVolIcon->setVisible(showMedia);
+  }
+
+  // ---- Idle state: Music tab ----
+  // Clear artwork, reset timestamps, show "Nothing Playing / Idle" when no session.
+  const bool wantMusicIdle = !mprisActive;
+  if (d.musicIdle != wantMusicIdle) {
+    d.musicIdle = wantMusicIdle;
+    if (wantMusicIdle) {
+      // Clear artwork.
+      if (d.musicAlbumArt != nullptr) {
+        d.musicAlbumArt->clear(notchRenderer);
+        d.musicAlbumArt->setVisible(false);
+        m_lastMusicArtUrl.clear();
+      }
+      // Set idle text.
+      if (d.musicTitle != nullptr) d.musicTitle->setText("Nothing Playing");
+      if (d.musicArtist != nullptr) d.musicArtist->setText("Idle");
+      if (d.musicAlbum != nullptr) {
+        d.musicAlbum->setVisible(false);
+      }
+      // Reset seek/timestamps.
+      if (d.musicSeek != nullptr) d.musicSeek->setValue(0.0F);
+      if (d.musicElapsed != nullptr) d.musicElapsed->setText("00:00");
+      if (d.musicRemaining != nullptr) d.musicRemaining->setText("-00:00");
+      if (d.musicPlayPause != nullptr) d.musicPlayPause->setGlyph("media-play");
+    }
+  } else if (!wantMusicIdle && !mediaTitle.empty()) {
+    // Session is active: ensure Music tab shows real info (already set above).
+    // Re-show artwork if hidden.
+    if (d.musicAlbumArt != nullptr && !d.musicAlbumArt->hasImage() && !mediaArtUrl.empty()) {
+      d.musicAlbumArt->setVisible(true);
+    }
+  }
+
+  // Fix 6: sync Column 1's large clock & full date with live system time every tick.
+  if (d.homeTime != nullptr) {
+    char timeOnly[16];
+    std::strftime(timeOnly, sizeof(timeOnly), "%I:%M %p", &tm);
+    d.homeTime->setText(timeOnly);
+  }
+  if (d.homeDate != nullptr) {
+    char dateFull[64];
+    std::strftime(dateFull, sizeof(dateFull), "%A, %d %B", &tm);
+    d.homeDate->setText(dateFull);
+  }
+
+  // Fix 3: live MPRIS wiring for the mini media player (progress, play/pause glyph, volume).
+  if (m_mpris != nullptr) {
+    auto ap = m_mpris->activePlayer();
+    if (ap.has_value()) {
+      if (d.homeMediaPlayPause != nullptr) {
+        const bool paused = (ap->playbackStatus == "Paused" || ap->playbackStatus == "Stopped");
+        d.homeMediaPlayPause->setGlyph(paused ? "player-play" : "player-pause");
+      }
+      if (d.homeMediaVolume != nullptr && !d.homeMediaVolume->dragging()) {
+        d.homeMediaVolume->setValue(ap->volume);
+      }
+      if (d.homeMediaVolumePct != nullptr) {
+        d.homeMediaVolumePct->setText(std::format("{:.0f}%", ap->volume * 100.0));
+      }
+    }
+  }
+
+  // Fallback: sync mini-player volume/readout from system audio when no MPRIS player is active.
+  if (d.homeMediaVolume != nullptr && m_audio != nullptr && !mprisActive && !d.homeMediaVolume->dragging()) {
+    const auto* sink = m_audio->defaultSink();
+    if (sink != nullptr) {
+      d.homeMediaVolume->setValue(static_cast<double>(sink->volume));
+    }
+  }
+  if (d.homeMediaVolumePct != nullptr && m_audio != nullptr && !mprisActive) {
+    const auto* sink = m_audio->defaultSink();
+    if (sink != nullptr) {
+      d.homeMediaVolumePct->setText(std::format("{:.0f}%", sink->volume * 100.0));
+    }
+  }
+
+  // Column 3 Audio Output slider, mute icon, and percentage sync.
+  if (d.homeVolumeSlider != nullptr && m_audio != nullptr && !d.homeVolumeSlider->dragging()) {
+    const auto* sink = m_audio->defaultSink();
+    if (sink != nullptr) {
+      d.homeVolumeSlider->setValue(std::clamp(static_cast<double>(sink->volume), 0.0, 1.0));
+    }
+  }
+  if (d.homeVolumePct != nullptr && m_audio != nullptr) {
+    const auto* sink = m_audio->defaultSink();
+    if (sink != nullptr) {
+      d.homeVolumePct->setText(std::format("{:.0f}%", sink->volume * 100.0));
+    }
+  }
+  if (d.homeVolumeMuteGlyph != nullptr && m_audio != nullptr) {
+    const auto* sink = m_audio->defaultSink();
+    const bool muted = sink != nullptr && sink->muted;
+    d.homeVolumeMuteGlyph->setGlyph(muted ? "volume-off" : "volume");
+  }
+
+  // Column 3 Microphone Input slider, mute icon, and percentage sync.
+  if (d.homeMicSlider != nullptr && m_audio != nullptr && !d.homeMicSlider->dragging()) {
+    const auto* src = m_audio->defaultSource();
+    if (src != nullptr) {
+      d.homeMicSlider->setValue(static_cast<double>(src->volume));
+    }
+  }
+  if (d.homeMicPct != nullptr && m_audio != nullptr) {
+    const auto* src = m_audio->defaultSource();
+    if (src != nullptr) {
+      d.homeMicPct->setText(std::format("{:.0f}%", src->volume * 100.0));
+    }
+  }
+  if (d.homeMicMuteGlyph != nullptr && m_audio != nullptr) {
+    const auto* src = m_audio->defaultSource();
+    const bool muted = src != nullptr && src->muted;
+    d.homeMicMuteGlyph->setGlyph(muted ? "microphone-off" : "microphone");
+  }
+
+  // Real active PipeWire output sink name for the Column 3 sink pill.
+  if (d.homeSink != nullptr && m_audio != nullptr) {
+    const auto* sink = m_audio->defaultSink();
+    d.homeSink->setText(sink != nullptr ? audioDeviceLabel(*sink) : std::string("Default Output"));
+  }
+
+  // Live sync: Column 3 volume slider & readout (skip setValue while dragging).
+  if (m_audio != nullptr) {
+    const auto* sink = m_audio->defaultSink();
+    if (d.homeVolumeSlider != nullptr && sink != nullptr && !d.homeVolumeSlider->dragging()) {
+      d.homeVolumeSlider->setValue(std::clamp(static_cast<double>(sink->volume), 0.0, 1.0));
+    }
+    if (d.homeVolumePct != nullptr && sink != nullptr) {
+      d.homeVolumePct->setText(std::format("{:.0f}%", sink->volume * 100.0));
+    }
+  }
+
+  // Live sync: Column 3 brightness slider & readout (skip setValue while dragging).
+  if (m_brightness != nullptr) {
+    const auto& displays = m_brightness->displays();
+    const BrightnessDisplay* disp = nullptr;
+    for (const auto& d2 : displays) {
+      if (d2.controllable) { disp = &d2; break; }
+    }
+    if (disp == nullptr && !displays.empty()) {
+      disp = &displays.front();
+    }
+    float bright = disp != nullptr ? disp->brightness : 0.0F;
+    if (d.homeBrightnessSlider != nullptr && !d.homeBrightnessSlider->dragging()) {
+      d.homeBrightnessSlider->setValue(static_cast<double>(bright));
+    }
+    if (d.homeBrightnessPct != nullptr) {
+      d.homeBrightnessPct->setText(std::format("{:.0f}%", bright * 100.0));
+    }
+  }
+
+  // Clipboard tab: delegate to Noctalia's native ClipboardPanel (search, list,
+  // thumbnails, copy/pin/delete buttons, clear button, scrolling — all native).
+  const std::size_t activeTab = instance.notchActiveTab;
+  if (activeTab == 2) {
+    if (m_clipboard == nullptr || m_clipboardPanel == nullptr) {
+      if (d.clipboardPlaceholder != nullptr) {
+        d.clipboardPlaceholder->setVisible(true);
+      }
+      return;
+    }
+    Renderer& cardRenderer = instance.surface->renderTarget().renderer();
+    m_clipboardPanel->layout(cardRenderer, kNotchContentW, kNotchContentH);
+    m_clipboardPanel->update(cardRenderer);
+  }
+
+  // Alerts tab: populate live notification cards when the tab is active.
+  // Cards are rendered inside d.alertsList (the scrollable container below the header).
+  if (activeTab == 3 && m_notifications != nullptr) {
+    const auto& notifs = m_notifications->all();
+
+    // Rebuild only when the notification list actually changed.
+    const std::uint64_t serial = m_notifications->changeSerial();
+    if (serial == d.notificationsLastSerial && !d.alertsCards.empty()) {
+      return;
+    }
+    d.notificationsLastSerial = serial;
+
+    // Update the "N notifications" header label.
+    if (d.alertsUnread != nullptr) {
+      d.alertsUnread->setText(std::format("{} notifications", notifs.size()));
+    }
+
+    // Remove previously added alert cards from the list container.
+    for (auto* card : d.alertsCards) {
+      d.alertsList->removeChild(card);
+    }
+    d.alertsCards.clear();
+
+    // Show empty state when there are no notifications.
+    if (notifs.empty()) {
+      auto emptyLabel = ui::label({.text = "No notifications", .fontSize = 13.0F,
+                                   .color = ColorSpec{.fixed = kNotchTextMuted}});
+      emptyLabel->setPosition(kNotchContentW * 0.5F - 70.0F, kNotchContentH * 0.5F - 34.0F - 6.5F);
+      d.tabs[3]->addChild(std::move(emptyLabel));
+      return;
+    }
+
+    // Clamp scroll index: 0 .. max(0, totalNotifications - 3) (3 visible cards).
+    if (d.notificationsScrollIndex < 0) d.notificationsScrollIndex = 0;
+    const int maxScroll = std::max(0, static_cast<int>(notifs.size()) - 3);
+    if (d.notificationsScrollIndex > maxScroll) d.notificationsScrollIndex = maxScroll;
+
+    // Jet-black notification cards: h=66, radius 12, 1px #2B2B2F border,
+    // y = 0 + row * 74 inside d.alertsList (2 full cards + peeking 3rd card).
+    const float cardY0 = 0.0F;
+    const float cardH = 66.0F;
+    const float cardStep = 74.0F;
+    const float iconPx = 20.0F;
+    const float iconX = 16.0F;
+    const float textX = 50.0F;
+
+    Renderer& cardRenderer = instance.surface->renderTarget().renderer();
+    int visibleRow = 0;
+    for (std::size_t i = static_cast<size_t>(d.notificationsScrollIndex);
+         i < notifs.size() && visibleRow < 3; ++i, ++visibleRow) {
+      const auto& n = notifs[i];
+
+      auto card = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
+                           .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
+                           .radius = 12.0F, .width = 952.0F, .height = cardH});
+      card->setPosition(16.0F, cardY0 + static_cast<float>(visibleRow) * cardStep);
+      auto* cardPtr = static_cast<Box*>(d.alertsList->addChild(std::move(card)));
+      d.alertsCards.push_back(cardPtr);
+
+      // Left app icon or bell glyph (20px) at x=16, y=23.
+      auto appIcon = ui::image({.fit = ImageFit::Cover, .radius = 6.0F,
+                                .width = iconPx, .height = iconPx});
+      appIcon->setPosition(iconX, 23.0F);
+      auto* appIconImage = static_cast<Image*>(cardPtr->addChild(std::move(appIcon)));
+      if (!n.icon.has_value() || n.icon.value().empty()) {
+        auto bellGlyph = ui::glyph({.glyph = "bell", .glyphSize = 20.0F,
+                                    .color = ColorSpec{.fixed = kNotchText}});
+        bellGlyph->setPosition(iconX, 23.0F);
+        cardPtr->addChild(std::move(bellGlyph));
+      } else {
+        appIconImage->setSourceFileAsync(cardRenderer, *m_asyncTextures, n.icon.value(), 48);
+      }
+
+      // Relative timestamp (e.g. "2 min ago").
+      std::string timeStr;
+      if (n.receivedWallClock.has_value()) {
+        timeStr = formatTimeAgo(*n.receivedWallClock);
+      } else {
+        timeStr = "now";
+      }
+
+      // Line 1: "<App Name> · <relative time>" at x=50, y=8.
+      auto appTimeLabel = ui::label({.text = n.appName + " · " + timeStr, .fontSize = 11.0F,
+                                     .color = ColorSpec{.fixed = kNotchTextMuted}});
+      appTimeLabel->setPosition(textX, 8.0F);
+      cardPtr->addChild(std::move(appTimeLabel));
+
+      // Line 2: summary (bold, primary) at x=50, y=24.
+      auto summaryLabel = ui::label({.text = n.summary, .fontSize = 13.0F,
+                                     .fontWeight = FontWeight::Bold,
+                                     .color = ColorSpec{.fixed = kNotchText},
+                                     .maxWidth = 840.0F, .maxLines = 1, .ellipsize = TextEllipsize::End});
+      summaryLabel->setPosition(textX, 24.0F);
+      cardPtr->addChild(std::move(summaryLabel));
+
+      // Line 3: body (muted) at x=50, y=42.
+      if (!n.body.empty()) {
+        auto bodyLabel = ui::label({.text = n.body, .fontSize = 12.0F,
+                                    .color = ColorSpec{.fixed = kNotchTextMuted},
+                                    .maxWidth = 840.0F, .maxLines = 1, .ellipsize = TextEllipsize::End});
+        bodyLabel->setPosition(textX, 42.0F);
+        cardPtr->addChild(std::move(bodyLabel));
+      }
+
+      // Right-aligned x dismiss button: 26x26 hover pill at x=912, y=20.
+      auto dismissBox = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
+                                 .radius = 13.0F, .width = 26.0F, .height = 26.0F});
+      dismissBox->setPosition(912.0F, 20.0F);
+      auto* dismissBoxPtr = static_cast<Box*>(cardPtr->addChild(std::move(dismissBox)));
+
+      auto dismissHover = ui::box({.fill = ColorSpec{.fixed = kNotchPill},
+                                   .radius = 13.0F, .width = 26.0F, .height = 26.0F,
+                                   .visible = false});
+      dismissHover->setPosition(0.0F, 0.0F);
+      auto* dismissHoverPtr = static_cast<Box*>(dismissBoxPtr->addChild(std::move(dismissHover)));
+
+      auto dismissGlyph = ui::glyph({.glyph = "x", .glyphSize = 13.0F,
+                                     .color = ColorSpec{.fixed = kNotchText}});
+      dismissGlyph->setPosition(912.0F + (26.0F - 13.0F) * 0.5F,
+                                20.0F + (26.0F - 13.0F) * 0.5F);
+      cardPtr->addChild(std::move(dismissGlyph));
+
+      // Topmost InputArea hit-box (added last so it's above the glyph), laid out for click hits.
+      auto dismissArea = ui::inputArea({.x = 912.0F, .y = 20.0F, .width = 26.0F, .height = 26.0F,
+                                        .onEnter = [dismissHoverPtr](const InputArea::PointerData&) {
+                                          dismissHoverPtr->setVisible(true);
+                                        },
+                                        .onLeave = [dismissHoverPtr]() { dismissHoverPtr->setVisible(false); },
+                                        .onClick = [this, id = n.id, &d](const InputArea::PointerData&) {
+                                          if (m_notifications != nullptr) {
+                                            m_notifications->close(id);
+                                          }
+                                          d.notificationsSnapshotHash = "0"; // force immediate re-render
+                                        }});
+      cardPtr->addChild(std::move(dismissArea));
+    }
+  }
+
+  // Shelf tab: populate staged file cards when the tab is active.
+  if (activeTab == 4) {
+    shelfScan();
+    updateNotchShelf(instance);
+  }
+
+  // Tab 5 — Notes: load notes.json, render scrollable note cards.
+  if (activeTab == 5 && d.notesQuickInput != nullptr && d.notesListContainer != nullptr) {
+    const std::filesystem::path notesJsonPath = m_shelfDir.parent_path() / "notes.json";
+
+    // Load notes from notes.json.
+    std::vector<std::pair<std::string, std::string>> loadedNotes;
+    {
+      std::ifstream ifs(notesJsonPath);
+      if (ifs) {
+        std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        std::size_t pos = 0;
+        while ((pos = content.find("\"text\"", pos)) != std::string::npos) {
+          std::size_t colon = content.find(':', pos);
+          std::size_t q1 = content.find('"', colon + 1);
+          std::size_t q2 = content.find('"', q1 + 1);
+          if (q1 != std::string::npos && q2 != std::string::npos) {
+            std::string noteText = content.substr(q1 + 1, q2 - q1 - 1);
+            std::size_t tsPos = content.find("\"timestamp\"", q2);
+            if (tsPos != std::string::npos) {
+              std::size_t tcolon = content.find(':', tsPos);
+              std::size_t tq1 = content.find('"', tcolon + 1);
+              std::size_t tq2 = content.find('"', tq1 + 1);
+              if (tq1 != std::string::npos && tq2 != std::string::npos) {
+                std::string noteTs = content.substr(tq1 + 1, tq2 - tq1 - 1);
+                loadedNotes.emplace_back(std::move(noteText), std::move(noteTs));
+              }
+            }
+          }
+          pos = q2 + 1;
+        }
+      }
+    }
+
+    // Compute snapshot hash.
+    std::string newHash;
+    for (const auto& [text, ts] : loadedNotes) {
+      newHash += text + "|" + ts + ";";
+    }
+    if (newHash != d.notesSnapshotHash) {
+      d.notesSnapshotHash = newHash;
+      d.notesEntries = loadedNotes;
+
+      // Clear old cards.
+      for (auto* card : d.notesCards) {
+        d.notesListContainer->removeChild(card);
+      }
+      d.notesCards.clear();
+
+      // Clamp scroll index.
+      if (d.notesScrollIndex < 0) d.notesScrollIndex = 0;
+      const int maxScroll = std::max(0, static_cast<int>(d.notesEntries.size()) - 3);
+      if (d.notesScrollIndex > maxScroll) d.notesScrollIndex = maxScroll;
+
+      // Render up to 3 visible cards.
+      const float cardY0 = 54.0F;
+      const float cardH = 42.0F;
+      const float cardStep = 48.0F;
+      const float cardX = 16.0F;
+      const float cardW = kNotchContentW - 32.0F;
+      int visibleRow = 0;
+      for (std::size_t i = static_cast<size_t>(d.notesScrollIndex);
+           i < d.notesEntries.size() && visibleRow < 3; ++i, ++visibleRow) {
+        const auto& [noteText, noteTs] = d.notesEntries[i];
+        const float y = cardY0 + static_cast<float>(visibleRow) * cardStep;
+
+        auto card = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
+                             .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
+                             .radius = 10.0F, .width = cardW, .height = cardH});
+        card->setPosition(cardX, y);
+        auto* cardPtr = static_cast<Box*>(d.notesListContainer->addChild(std::move(card)));
+        d.notesCards.push_back(cardPtr);
+
+        // Left icon: 16px file-text glyph.
+        auto icon = ui::glyph({.glyph = "file-text", .glyphSize = 16.0F,
+                               .color = ColorSpec{.fixed = kNotchTextMuted}});
+        icon->setPosition(cardX + 12.0F, y + 13.0F);
+        d.notesListContainer->addChild(std::move(icon));
+
+        // Note text.
+        auto textLbl = ui::label({.text = noteText, .fontSize = 13.0F,
+                                  .fontWeight = FontWeight::Bold,
+                                  .color = ColorSpec{.fixed = kNotchText},
+                                  .maxWidth = 780.0F, .maxLines = 1, .ellipsize = TextEllipsize::End});
+        textLbl->setPosition(cardX + 38.0F, y + 6.0F);
+        d.notesListContainer->addChild(std::move(textLbl));
+
+        // Timestamp.
+        auto tsLbl = ui::label({.text = noteTs, .fontSize = 11.0F,
+                                .color = ColorSpec{.fixed = kNotchTextMuted}});
+        tsLbl->setPosition(cardX + 38.0F, y + 24.0F);
+        d.notesListContainer->addChild(std::move(tsLbl));
+
+        // Copy button (x=880).
+        auto copyBtn = this->makeHoverButton(instance, "copy", nullptr,
+                                             [this, &d, noteText]() {
+                                               if (m_clipboard != nullptr) {
+                                                 m_clipboard->copyText(noteText);
+                                               }
+                                               d.notesSnapshotHash = "0";
+                                             },
+                                             26.0F, 26.0F);
+        copyBtn->setPosition(880.0F, y + 8.0F);
+        d.notesListContainer->addChild(std::move(copyBtn));
+
+        // Trash button (x=914).
+        auto trashBtn = this->makeHoverButton(instance, "trash", nullptr,
+                                              [this, &d, noteText, i]() {
+                                                // Remove note from notes.json.
+                                                std::filesystem::path trashNotesPath =
+                                                    m_shelfDir.parent_path() / "notes.json";
+                                                std::vector<std::pair<std::string, std::string>> notes;
+                                                {
+                                                  std::ifstream ifs(trashNotesPath);
+                                                  if (ifs) {
+                                                    std::string content(
+                                                        (std::istreambuf_iterator<char>(ifs)),
+                                                        std::istreambuf_iterator<char>());
+                                                    std::size_t pos = 0;
+                                                    while ((pos = content.find("\"text\"", pos)) !=
+                                                           std::string::npos) {
+                                                      std::size_t colon = content.find(':', pos);
+                                                      std::size_t q1 = content.find('"', colon + 1);
+                                                      std::size_t q2 = content.find('"', q1 + 1);
+                                                      if (q1 != std::string::npos &&
+                                                          q2 != std::string::npos) {
+                                                        std::string nt =
+                                                            content.substr(q1 + 1, q2 - q1 - 1);
+                                                        std::size_t tsPos =
+                                                            content.find("\"timestamp\"", q2);
+                                                        if (tsPos != std::string::npos) {
+                                                          std::size_t tcolon =
+                                                              content.find(':', tsPos);
+                                                          std::size_t tq1 =
+                                                              content.find('"', tcolon + 1);
+                                                          std::size_t tq2 =
+                                                              content.find('"', tq1 + 1);
+                                                          if (tq1 != std::string::npos &&
+                                                              tq2 != std::string::npos) {
+                                                            std::string nts =
+                                                                content.substr(tq1 + 1,
+                                                                               tq2 - tq1 - 1);
+                                                            if (nt != noteText) {
+                                                              notes.emplace_back(
+                                                                std::move(nt),
+                                                                std::move(nts));
+                                                            }
+                                                          }
+                                                        }
+                                                      }
+                                                      pos = q2 + 1;
+                                                    }
+                                                  }
+                                                }
+                                                std::ofstream ofs(trashNotesPath);
+                                                if (ofs) {
+                                                  ofs << "[\n";
+                                                  for (std::size_t j = 0; j < notes.size(); ++j) {
+                                                    ofs << "  {\"text\": \""
+                                                        << notes[j].first << "\", \"timestamp\": \""
+                                                        << notes[j].second << "\"}";
+                                                    if (j + 1 < notes.size()) {
+                                                      ofs << ",";
+                                                    }
+                                                    ofs << "\n";
+                                                  }
+                                                  ofs << "]\n";
+                                                }
+                                                d.notesSnapshotHash = "0";
+                                              },
+                                              26.0F, 26.0F);
+        trashBtn->setPosition(914.0F, y + 8.0F);
+        d.notesListContainer->addChild(std::move(trashBtn));
+      }
+    }
+
+    // Show empty state when no notes.
+    if (d.notesEntries.empty() && d.notesSnapshotHash != "empty") {
+      d.notesSnapshotHash = "empty";
+      auto emptyLbl = ui::label({.text = "No notes yet. Jot something down above.",
+                                 .fontSize = 13.0F, .color = ColorSpec{.fixed = kNotchTextMuted}});
+      emptyLbl->setPosition(kNotchContentW * 0.5F - 110.0F,
+                            kNotchContentH * 0.5F - 6.5F);
+      d.notesListContainer->addChild(std::move(emptyLbl));
+    }
+  }
+
+  // Tab 6 — Calendar: live month label + reminder list for selected date.
+  if (activeTab == 6 && d.calMonthLabel != nullptr && d.calSelectedDateLabel != nullptr
+      && d.calReminderList != nullptr) {
+    static constexpr const char* kMonthNames[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                                     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    d.calMonthLabel->setText(std::format("{} {}", kMonthNames[d.calMonth - 1], d.calYear));
+    // Center month label within x=48..292.
+    d.calMonthLabel->measure(instance.surface->renderTarget().renderer());
+    d.calMonthLabel->setPosition(54.0F + (302.0F - 54.0F - d.calMonthLabel->width()) * 0.5F, 15.0F);
+
+    // Selected date header.
+    std::tm selTm = {};
+    selTm.tm_year = d.calYear - 1900;
+    selTm.tm_mon = d.calMonth - 1;
+    selTm.tm_mday = d.calSelectedDay > 0 ? d.calSelectedDay : 1;
+    std::mktime(&selTm);
+    char dateBuf[64];
+    std::strftime(dateBuf, sizeof(dateBuf), "%A, %d %b %Y", &selTm);
+    d.calSelectedDateLabel->setText(dateBuf);
+
+    // Load reminders for selected date.
+    auto key = std::format("{:04d}-{:02d}-{:02d}", d.calYear, d.calMonth,
+                           d.calSelectedDay > 0 ? d.calSelectedDay : 1);
+    std::filesystem::path remindersPath = m_shelfDir.parent_path() / "calendar_reminders.json";
+    std::vector<std::string> reminders;
+    {
+      std::ifstream ifs(remindersPath);
+      if (ifs) {
+        std::string content((std::istreambuf_iterator<char>(ifs)),
+                            std::istreambuf_iterator<char>());
+        std::size_t pos = 0;
+        while ((pos = content.find("\"" + key + "\"", pos)) != std::string::npos) {
+          std::size_t bracket = content.find('[', pos);
+          std::size_t endBracket = content.find(']', bracket);
+          if (bracket != std::string::npos && endBracket != std::string::npos) {
+            std::string itemsContent = content.substr(bracket + 1, endBracket - bracket - 1);
+            std::size_t itemPos = 0;
+            while ((itemPos = itemsContent.find('"', itemPos)) != std::string::npos) {
+              std::size_t endQuote = itemsContent.find('"', itemPos + 1);
+              if (endQuote != std::string::npos) {
+                reminders.emplace_back(itemsContent.substr(itemPos + 1, endQuote - itemPos - 1));
+                itemPos = endQuote + 1;
+              } else {
+                break;
+              }
+            }
+          }
+          pos = endBracket + 1;
+        }
+      }
+    }
+
+    // Compute snapshot hash.
+    std::string newHash;
+    for (const auto& r : reminders) newHash += r + ";";
+    if (newHash != d.calRemindersSnapshotHash) {
+      d.calRemindersSnapshotHash = newHash;
+
+      // Clear old rows.
+      for (auto* row : d.calReminderRows) {
+        d.calReminderList->removeChild(row);
+      }
+      d.calReminderRows.clear();
+
+      const float rowY0 = 0.0F;
+      const float rowH = 22.0F;
+      const float rowGap = 4.0F;
+      for (std::size_t i = 0; i < reminders.size(); ++i) {
+        const float y = rowY0 + static_cast<float>(i) * (rowH + rowGap);
+        auto row = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
+                            .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
+                            .radius = 6.0F, .width = 568.0F, .height = rowH});
+        row->setPosition(0.0F, y);
+        auto* rowPtr = static_cast<Box*>(d.calReminderList->addChild(std::move(row)));
+        d.calReminderRows.push_back(rowPtr);
+
+        auto textLbl = ui::label({.text = reminders[i], .fontSize = 12.0F,
+                                   .color = ColorSpec{.fixed = kNotchText},
+                                   .maxWidth = 500.0F, .maxLines = 1,
+                                   .ellipsize = TextEllipsize::End});
+        textLbl->setPosition(12.0F, y + (rowH - 12.0F) * 0.5F);
+        rowPtr->addChild(std::move(textLbl));
+
+        auto trashBtn = this->makeHoverButton(instance, "trash", nullptr,
+                                              [this, &d, key, reminderText = reminders[i]]() {
+                                                // Remove reminder from calendar_reminders.json.
+                                                std::filesystem::path trashRemindersPath =
+                                                    m_shelfDir.parent_path() /
+                                                    "calendar_reminders.json";
+                                                std::string content;
+                                                {
+                                                  std::ifstream ifs(trashRemindersPath);
+                                                  if (ifs) {
+                                                    content = std::string(
+                                                        (std::istreambuf_iterator<char>(ifs)),
+                                                        std::istreambuf_iterator<char>());
+                                                  }
+                                                }
+                                                // Remove this date's entry entirely if it only had
+                                                // this one reminder; otherwise filter it out.
+                                                std::string keyPattern = "\"" + key + "\"";
+                                                std::size_t kpos = content.find(keyPattern);
+                                                if (kpos != std::string::npos) {
+                                                  // Find the items array for this key.
+                                                  std::size_t bracket = content.find('[', kpos);
+                                                  std::size_t endBracket =
+                                                      content.find(']', bracket);
+                                                  if (bracket != std::string::npos &&
+                                                      endBracket != std::string::npos) {
+                                                    std::string itemsContent =
+                                                        content.substr(bracket + 1,
+                                                                     endBracket -
+                                                                         bracket - 1);
+                                                    std::string filtered;
+                                                    std::size_t itemPos = 0;
+                                                    bool first = true;
+                                                    while ((itemPos =
+                                                                itemsContent.find('"',
+                                                                                  itemPos)) !=
+                                                           std::string::npos) {
+                                                      std::size_t endQuote =
+                                                          itemsContent.find('"', itemPos + 1);
+                                                      if (endQuote == std::string::npos)
+                                                        break;
+                                                      std::string itemText =
+                                                          itemsContent.substr(
+                                                              itemPos + 1,
+                                                              endQuote - itemPos - 1);
+                                                      if (itemText != reminderText) {
+                                                        if (!first)
+                                                          filtered += ", ";
+                                                        filtered += "\"" + itemText + "\"";
+                                                        first = false;
+                                                      }
+                                                      itemPos = endQuote + 1;
+                                                    }
+                                                    if (filtered.empty()) {
+                                                      // Remove the entire key entry.
+                                                      std::size_t commaAfter =
+                                                          content.find(',', endBracket);
+                                                      std::size_t commaBefore =
+                                                          content.rfind(',', kpos);
+                                                      if (commaAfter != std::string::npos &&
+                                                          commaAfter < content.size() - 1) {
+                                                        content.erase(kpos - 1,
+                                                                      commaAfter - kpos + 1);
+                                                      } else if (commaBefore != std::string::npos) {
+                                                        content.erase(commaBefore,
+                                                                      endBracket - commaBefore +
+                                                                          2);
+                                                      } else {
+                                                        content.erase(
+                                                            content.find('{', kpos - 100),
+                                                            endBracket + 2);
+                                                      }
+                                                    } else {
+                                                      content.replace(bracket + 1,
+                                                                      endBracket - bracket - 1,
+                                                                      filtered);
+                                                    }
+                                                  }
+                                                }
+                                                std::ofstream ofs(trashRemindersPath);
+                                                if (ofs) {
+                                                  ofs << content;
+                                                }
+                                                d.calRemindersSnapshotHash = "0";
+                                              },
+                                              22.0F, 22.0F);
+        trashBtn->setPosition(540.0F, y + (rowH - 22.0F) * 0.5F);
+        d.calReminderList->addChild(std::move(trashBtn));
+      }
+    }
+  }
+
+  // Tab 8 — Sound / Per-App Audio: live sync master volume & mute from PipeWire.
+  if (activeTab == 8 && m_audio != nullptr) {
+    const auto* sink = m_audio->defaultSink();
+    const auto* source = m_audio->defaultSource();
+
+    if (sink != nullptr) {
+      if (d.soundMasterVolume != nullptr && !d.soundMasterVolume->dragging()) {
+        d.soundMasterVolume->setValue(std::clamp(sink->volume, 0.0f, 1.0f));
+      }
+      if (d.soundMasterMuteGlyph != nullptr) {
+        d.soundMasterMuteGlyph->setGlyph(sink->muted ? "volume-off" : "volume");
+      }
+      if (d.soundMasterPct != nullptr) {
+        d.soundMasterPct->setText(std::format("{:.0f}%", sink->volume * 100.0));
+      }
+      if (d.soundSinkName != nullptr) {
+        d.soundSinkName->setText(audioDeviceLabel(*sink));
+      }
+    }
+    if (source != nullptr) {
+      if (d.soundMicVolume != nullptr && !d.soundMicVolume->dragging()) {
+        d.soundMicVolume->setValue(std::clamp(source->volume, 0.0f, 1.0f));
+      }
+      if (d.soundMicMuteGlyph != nullptr) {
+        d.soundMicMuteGlyph->setGlyph(source->muted ? "microphone-off" : "microphone");
+      }
+      if (d.soundMicPct != nullptr) {
+        d.soundMicPct->setText(std::format("{:.0f}%", source->volume * 100.0));
+      }
+      if (d.soundSourceName != nullptr) {
+        d.soundSourceName->setText(audioDeviceLabel(*source));
+      }
+    }
+  }
+
+  // Tab 8 — Per-application audio cards (uniform single-row 44px cards).
+  if (activeTab == 8 && m_audio != nullptr && d.soundStreamList != nullptr) {
+    Renderer& renderer = instance.surface->renderTarget().renderer();
+    const auto& playbackStreams = m_audio->state().programOutputs;
+    const auto& recordingStreams = m_audio->state().sourceOutputs;
+
+    // Flatten all streams (playback + recording) into one list, each tagged with its kind.
+    struct StreamEntry {
+      const AudioNode* node = nullptr;
+      bool isRecording = false;
+    };
+    std::vector<StreamEntry> allStreams;
+    allStreams.reserve(playbackStreams.size() + recordingStreams.size());
+    for (const auto& s : playbackStreams) {
+      allStreams.push_back(StreamEntry{&s, false});
+    }
+    for (const auto& s : recordingStreams) {
+      allStreams.push_back(StreamEntry{&s, true});
+    }
+
+    // Sort by application name for stable ordering.
+    std::ranges::sort(allStreams, [](const StreamEntry& a, const StreamEntry& b) {
+      const std::string& na = a.node->applicationName.empty() ? a.node->name : a.node->applicationName;
+      const std::string& nb = b.node->applicationName.empty() ? b.node->name : b.node->applicationName;
+      return na < nb;
+    });
+
+    // Change hash covering all streams.
+    std::string newHash;
+    for (const auto& e : allStreams) {
+      newHash += std::string(e.isRecording ? "R" : "P") + ":" + e.node->name + "|" + std::to_string(e.node->id)
+                 + ":" + std::to_string(e.node->volume) + ":" + (e.node->muted ? "1" : "0") + ";";
+    }
+
+    if (newHash != d.soundStreamSnapshotHash) {
+      d.soundStreamSnapshotHash = newHash;
+
+      // Show/hide empty-state label based on whether streams exist.
+      if (d.soundEmptyLabel != nullptr) {
+        d.soundEmptyLabel->setVisible(allStreams.empty());
+      }
+
+      // Clear old rows.
+      for (auto* row : d.soundStreamRows) {
+        d.soundStreamList->removeChild(row);
+      }
+      d.soundStreamRows.clear();
+
+      const float rowY0 = 48.0F;
+      const float rowH = 44.0F;
+      const float rowPitch = 50.0F;
+      const float rowX = 16.0F;
+      const float rowW = 952.0F;
+      const int maxVisible = 3;
+
+      Renderer& appRenderer = instance.surface->renderTarget().renderer();
+
+      int visibleStart = d.soundStreamScrollIndex;
+      int visibleEnd = std::min(static_cast<int>(allStreams.size()), visibleStart + maxVisible);
+
+      if (allStreams.empty()) {
+        auto emptyLbl = ui::label({.text = "No active audio applications",
+                                   .fontSize = 13.0F,
+                                   .color = ColorSpec{.fixed = rgbHex(0x8E8E93)}});
+        emptyLbl->measure(appRenderer);
+        emptyLbl->setPosition((kNotchContentW - emptyLbl->width()) * 0.5F,
+                              rowY0 + (maxVisible * static_cast<int>(rowPitch) - emptyLbl->height()) * 0.5F);
+        d.soundStreamList->addChild(std::move(emptyLbl));
+      } else {
+        for (int i = visibleStart; i < visibleEnd; ++i) {
+          const auto& e = allStreams[static_cast<std::size_t>(i)];
+          const float absY = rowY0 + static_cast<float>(i - visibleStart) * rowPitch;
+          const bool isRec = e.isRecording;
+          const AudioNode& s = *e.node;
+
+          auto card = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x141416)},
+                              .border = ColorSpec{.fixed = rgbHex(0x2B2B2F)}, .borderWidth = 1.0F,
+                              .radius = 10.0F, .width = rowW, .height = rowH});
+          card->setPosition(rowX, absY);
+          auto* cardPtr = static_cast<Box*>(d.soundStreamList->addChild(std::move(card)));
+          d.soundStreamRows.push_back(cardPtr);
+
+          // App icon: resolve via icon theme, trying specific app names then fallbacks.
+          std::string iconPath;
+          if (!s.iconName.empty()) {
+            iconPath = instance.iconResolver.resolve(s.iconName, 24);
+          }
+          // Try app-specific icon names before generic fallbacks.
+          if (iconPath.empty() && !s.applicationName.empty()) {
+            std::string appLower = s.applicationName;
+            std::ranges::transform(appLower, appLower.begin(), [](unsigned char c) { return std::tolower(c); });
+            // Try the app name directly (e.g., "waterfox", "firefox", "spotify").
+            iconPath = instance.iconResolver.resolve(appLower, 24);
+            // Browser fallback: "world" for web browsers.
+            if (iconPath.empty()) {
+              static const std::vector<std::string> kBrowserApps = {"waterfox", "firefox", "chromium",
+                                                                     "google-chrome", "brave", "opera"};
+              static const std::vector<std::string> kBrowserIcons = {"world", "world", "chromium-browser",
+                                                                      "google-chrome", "brave", "opera"};
+              for (std::size_t bi = 0; bi < kBrowserApps.size(); ++bi) {
+                if (appLower == kBrowserApps[bi]) {
+                  iconPath = instance.iconResolver.resolve(kBrowserIcons[bi], 24);
+                  break;
+                }
+              }
+            }
+          }
+          if (iconPath.empty()) {
+            auto iconGlyph = ui::glyph({.glyph = "apps", .glyphSize = 16.0F,
+                                         .color = ColorSpec{.fixed = kNotchTextMuted}});
+            iconGlyph->setPosition(rowX + 14.0F, absY + 14.0F);
+            d.soundStreamList->addChild(std::move(iconGlyph));
+          } else {
+            auto iconImg = ui::image({.fit = ImageFit::Cover, .radius = 6.0F,
+                                      .width = 24.0F, .height = 24.0F});
+            iconImg->setPosition(rowX + 14.0F, absY + 10.0F);
+            iconImg->setSourceFile(appRenderer, iconPath, 24, true);
+            d.soundStreamList->addChild(std::move(iconImg));
+          }
+
+          // App name (bold, white, ellipsized, vertically centered).
+          auto nameLbl = ui::label({.text = s.applicationName.empty() ? s.name : s.applicationName,
+                                     .fontSize = 13.0F, .fontWeight = FontWeight::Bold,
+                                     .color = ColorSpec{.fixed = kNotchText},
+                                     .maxWidth = 175.0F, .maxLines = 1,
+                                     .ellipsize = TextEllipsize::End});
+          nameLbl->setPosition(rowX + 48.0F, absY + 13.0F);
+          d.soundStreamList->addChild(std::move(nameLbl));
+
+          // Mute button: volume/volume-off or microphone/microphone-off.
+          auto muteBtn = this->makeHoverButton(instance,
+              isRec ? (s.muted ? "microphone-off" : "microphone")
+                    : (s.muted ? "volume-off" : "volume"), nullptr,
+              [this, id = s.id, muted = s.muted, isRec]() {
+                if (m_audio != nullptr) {
+                  if (isRec) m_audio->setSourceOutputMuted(id, !muted);
+                  else m_audio->setProgramOutputMuted(id, !muted);
+                }
+              },
+              30.0F, 20.0F);
+          muteBtn->setPosition(rowX + 906.0F, absY + 7.0F);
+          muteBtn->layout(renderer);
+          d.soundStreamList->addChild(std::move(muteBtn));
+
+          // Stream slider: x=236, y=10, width=606, explicitly sized + laid out.
+          auto slider = static_cast<Slider*>(d.soundStreamList->addChild(ui::slider({
+              .minValue = 0.0F, .maxValue = 1.0F, .step = 0.01F,
+              .value = std::clamp(s.volume, 0.0f, 1.0f),
+              .trackHeight = Style::sliderTrackHeight,
+              .thumbSize = Style::sliderThumbSize,
+              .controlHeight = Style::controlHeightSm,
+              .width = 606.0F,
+              .onValueChanged = [this, id = s.id, isRec](double value) {
+                if (m_audio != nullptr) {
+                  if (isRec) m_audio->setSourceOutputVolume(id, static_cast<float>(value));
+                  else m_audio->setProgramOutputVolume(id, static_cast<float>(value));
+                }
+              },
+          })));
+          slider->setPosition(rowX + 236.0F, absY + 10.0F);
+          slider->setSize(606.0F, slider->height());
+          slider->layout(renderer);
+
+          // Percentage readout (right-aligned).
+          auto pctLbl = ui::label({.text = std::format("{:.0f}%", s.volume * 100.0F),
+                                    .fontSize = 12.0F,
+                                    .color = ColorSpec{.fixed = rgbHex(0x8E8E93)}});
+          pctLbl->measure(appRenderer);
+          pctLbl->setPosition(rowX + 852.0F + (42.0F - pctLbl->width()), absY + 13.0F);
+          d.soundStreamList->addChild(std::move(pctLbl));
+        }
+      }
+    }
+  }
+
+  // Tab 9 — Bluetooth Devices: refresh device list from BlueZ.
+  if (activeTab == 9 && m_bluetooth != nullptr) {
+    m_bluetooth->refresh();
+    const auto& state = m_bluetooth->state();
+    if (d.btPowerLabel != nullptr) {
+      d.btPowerLabel->setText(state.powered ? "On" : "Off");
+    }
+    if (d.btPowerGlyph != nullptr) {
+      d.btPowerGlyph->setGlyph(state.powered ? "bluetooth" : "bluetooth-off");
+    }
+    // Render device list (simple entries).
+    if (d.btDeviceList != nullptr) {
+      // Clear previous device rows.
+      for (auto* row : d.btDeviceRows) {
+        d.btDeviceList->removeChild(row);
+      }
+      d.btDeviceRows.clear();
+      const auto& devices = m_bluetooth->devices();
+      float rowY = 0.0F;
+      for (const auto& dev : devices) {
+        if (rowY > 104.0F) break;
+        auto row = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
+                            .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
+                            .radius = 6.0F, .width = 880.0F, .height = 24.0F});
+        row->setPosition(0.0F, rowY);
+        auto* rowPtr = static_cast<Box*>(d.btDeviceList->addChild(std::move(row)));
+        d.btDeviceRows.push_back(rowPtr);
+        auto nameLbl = ui::label({.text = dev.alias.empty() ? dev.address : dev.alias,
+                                  .fontSize = 12.0F, .color = ColorSpec{.fixed = kNotchText}});
+        nameLbl->setPosition(12.0F, rowY + 6.0F);
+        rowPtr->addChild(std::move(nameLbl));
+        auto stateLbl = ui::label({.text = dev.connected ? "Connected" : dev.paired ? "Paired" : "Available",
+                                   .fontSize = 11.0F, .color = ColorSpec{.fixed = kNotchTextMuted}});
+        stateLbl->setPosition(700.0F, rowY + 6.0F);
+        rowPtr->addChild(std::move(stateLbl));
+        rowY += 28.0F;
+      }
+    }
+  }
+
+  // Column 4 (Home tab): Bluetooth device list with scroll + Connect/Disconnect.
+  if (m_bluetooth != nullptr && d.bluetoothList != nullptr) {
+    const auto& state = m_bluetooth->state();
+    if (d.bluetoothHeader != nullptr) {
+      d.bluetoothHeader->setText(state.powered ? "BLUETOOTH" : "BLUETOOTH");
+    }
+    if (d.bluetoothRefreshGlyph != nullptr) {
+      d.bluetoothRefreshGlyph->setGlyph("refresh");
+    }
+    if (d.bluetoothSettingsGlyph != nullptr) {
+      d.bluetoothSettingsGlyph->setGlyph(state.powered ? "settings" : "power");
+    }
+
+    // Sort devices: connected first, then paired, then discovered.
+    std::vector<const BluetoothDeviceInfo*> sorted;
+    for (const auto& dev : m_bluetooth->devices()) {
+      sorted.push_back(&dev);
+    }
+    std::sort(sorted.begin(), sorted.end(),
+              [](const BluetoothDeviceInfo* a, const BluetoothDeviceInfo* b) {
+                int rankA = a->connected ? 0 : (a->paired ? 1 : 2);
+                int rankB = b->connected ? 0 : (b->paired ? 1 : 2);
+                return rankA < rankB;
+              });
+
+    // Clear previous rows.
+    for (auto* row : d.homeBtDeviceRows) {
+      d.bluetoothList->removeChild(row);
+    }
+    d.homeBtDeviceRows.clear();
+
+    const float rowW = 128.0F;
+    const float rowH = 28.0F;
+    const float rowPitch = 34.0F;
+    const int maxVisible = 4;
+
+    bool anyDevices = false;
+    int renderIndex = 0;
+    for (auto* dev : sorted) {
+      if (renderIndex < d.homeBtScrollIndex) {
+        renderIndex++;
+        continue;
+      }
+      if (renderIndex - d.homeBtScrollIndex >= maxVisible) break;
+
+      anyDevices = true;
+      const float rowY = static_cast<float>(renderIndex - d.homeBtScrollIndex) * rowPitch;
+
+      // Row container keeps hover pill, pill, icon, name and input area together so they can
+      // be removed as a unit when the list is rebuilt.
+      auto rowContainer = ui::node({.x = 0.0F, .y = rowY, .width = rowW, .height = rowH,
+                                    .participatesInLayout = false});
+      auto* rc = rowContainer.get();
+
+      // Hover fill (#222225), revealed only while the pointer is over the row.
+      auto hover = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x222225)},
+                            .radius = 8.0F, .width = rowW, .height = rowH,
+                            .visible = false});
+      hover->setPosition(0.0F, 0.0F);
+      auto* hoverPtr = static_cast<Box*>(rowContainer->addChild(std::move(hover)));
+
+      // Device pill (#1C1C1F, 1px #2B2B2F border when connected).
+      auto pill = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x1C1C1F)},
+                           .border = dev->connected ? ColorSpec{.fixed = rgbHex(0x2B2B2F)}
+                                                    : ColorSpec{},
+                           .borderWidth = dev->connected ? 1.0F : 0.0F,
+                           .radius = 8.0F, .width = rowW, .height = rowH});
+      pill->setPosition(0.0F, 0.0F);
+      rowContainer->addChild(std::move(pill));
+
+      // Device-type icon (mouse / headphones / earbuds / keyboard / bluetooth fallback).
+      auto icon = ui::glyph({.glyph = btDeviceGlyph(dev->kind), .glyphSize = 14.0F,
+                             .color = ColorSpec{.fixed = dev->connected ? rgbHex(0xA6B5FF)
+                                                                          : kNotchTextMuted}});
+      icon->setPosition(8.0F, 7.0F);
+      rowContainer->addChild(std::move(icon));
+
+      // Device name.
+      std::string name = dev->alias.empty() ? dev->address : dev->alias;
+      auto nameLbl = ui::label({.text = name, .fontSize = 12.0F,
+                                .color = ColorSpec{.fixed = dev->connected ? kNotchText
+                                                                           : rgbHex(0xD0D0D5)},
+                                .maxWidth = 92.0F, .maxLines = 1, .ellipsize = TextEllipsize::End});
+      nameLbl->setPosition(28.0F, 7.0F);
+      rowContainer->addChild(std::move(nameLbl));
+
+      // Connect/Disconnect on click; hover reveals the #222225 fill.
+      auto area = ui::inputArea({.x = 0.0F, .y = 0.0F, .width = rowW, .height = rowH,
+                                 .participatesInLayout = false,
+                                 .onEnter = [hoverPtr](const InputArea::PointerData&) {
+                                   if (hoverPtr != nullptr) hoverPtr->setVisible(true);
+                                 },
+                                 .onLeave = [hoverPtr]() {
+                                   if (hoverPtr != nullptr) hoverPtr->setVisible(false);
+                                 },
+                                 .onClick = [this, devPath = dev->path, connected = dev->connected](
+                                     const InputArea::PointerData&) {
+                                   if (m_bluetooth == nullptr) return;
+                                   if (connected) {
+                                     m_bluetooth->disconnectDevice(devPath);
+                                   } else {
+                                     m_bluetooth->connect(devPath);
+                                   }
+                                 }});
+      rowContainer->addChild(std::move(area));
+
+      d.bluetoothList->addChild(std::move(rowContainer));
+      d.homeBtDeviceRows.push_back(static_cast<Node*>(rc));
+      renderIndex++;
+    }
+
+    if (d.bluetoothEmpty != nullptr) {
+      d.bluetoothEmpty->setVisible(!anyDevices);
+    }
+  }
+
+  // Tab 10 — System Performance: live metrics from SystemMonitorService.
+  if (activeTab == 10 && m_sysmon != nullptr) {
+    const auto& stats = m_sysmon->latest();
+    if (d.sysCpuPct != nullptr) {
+      d.sysCpuPct->setText(std::format("{:.0f}%", stats.cpuUsagePercent));
+    }
+    if (d.sysCpuBar != nullptr) {
+      d.sysCpuBar->setProgress(static_cast<float>(stats.cpuUsagePercent / 100.0));
+    }
+    if (d.sysCpuTemp != nullptr && stats.cpuTempAvailable) {
+      d.sysCpuTemp->setText(std::format("{:.0f} °C", stats.cpuTempC.value_or(0.0)));
+    }
+    if (d.sysCpuLoad != nullptr) {
+      d.sysCpuLoad->setText(std::format("load: {:.2f}", stats.loadAvg1));
+    }
+    if (d.sysMemUsed != nullptr && d.sysMemTotal != nullptr) {
+      const double usedGiB = static_cast<double>(stats.ramUsedMb) / 1024.0;
+      const double totalGiB = static_cast<double>(stats.ramTotalMb) / 1024.0;
+      d.sysMemUsed->setText(std::format("{:.1f} GiB", usedGiB));
+      d.sysMemTotal->setText(std::format("/ {:.1f} GiB", totalGiB));
+    }
+    if (d.sysMemPct != nullptr) {
+      d.sysMemPct->setText(std::format("{:.0f}%", stats.ramUsagePercent));
+    }
+    if (d.sysMemBar != nullptr) {
+      d.sysMemBar->setProgress(static_cast<float>(stats.ramUsagePercent / 100.0));
+    }
+    if (d.sysGpuPct != nullptr && stats.gpuUsagePercent.has_value()) {
+      d.sysGpuPct->setText(std::format("{:.0f}%", stats.gpuUsagePercent.value()));
+    }
+    if (d.sysGpuBar != nullptr && stats.gpuUsagePercent.has_value()) {
+      d.sysGpuBar->setProgress(static_cast<float>(stats.gpuUsagePercent.value() / 100.0));
+    }
+    if (d.sysGpuTemp != nullptr && stats.gpuTempC.has_value()) {
+      d.sysGpuTemp->setText(std::format("{:.0f} °C", stats.gpuTempC.value()));
+    }
+    if (d.sysDiskUsed != nullptr) {
+      d.sysDiskUsed->setText(std::format("{:.0f} GB", static_cast<double>(stats.ramUsedMb) / 1024.0));
+    }
+    if (d.sysNetRx != nullptr) {
+      d.sysNetRx->setText(std::format("RX: {:.0f} B/s", stats.netRxBytesPerSec));
+    }
+    if (d.sysNetTx != nullptr) {
+      d.sysNetTx->setText(std::format("TX: {:.0f} B/s", stats.netTxBytesPerSec));
+    }
+  }
+}
+
+void Bar::buildNotchTabHome(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  Node* t = d.tabs[0];
+  const float colW1 = 225.0F;  // Clock & Weather
+  const float colW2 = 315.0F;  // Mini Media Player
+  const float colW3 = 260.0F;  // Audio & Brightness (wider for sliders)
+  const float colW4 = 148.0F;  // Bluetooth (narrower sidebar card)
+  const float colGap = 12.0F;
+  const float cardH = kNotchContentH;
+
+  auto transportClick = [this](const char* method) {
+    if (m_mpris == nullptr) {
+      return;
+    }
+    auto ap = m_mpris->activePlayer();
+    if (!ap.has_value()) {
+      return;
+    }
+    if (std::string(method) == "previous") {
+      m_mpris->previous(ap->busName);
+    } else if (std::string(method) == "playPause") {
+      m_mpris->playPause(ap->busName);
+    } else if (std::string(method) == "next") {
+      m_mpris->next(ap->busName);
+    }
+  };
+
+  // A card column: #141416 fill, hairline border, radius 16, padding, gap.
+  auto cardColumn = [&](float w, float h, float pad, float gap, FlexAlign align,
+                        FlexJustify justify) -> std::unique_ptr<Flex> {
+    return ui::column({.align = align, .justify = justify, .gap = gap, .padding = pad,
+                       .fill = ColorSpec{.fixed = kNotchCard}, .radius = 16.0F,
+                       .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
+                       .width = w, .height = h});
+  };
+
+  auto row = ui::row({.align = FlexAlign::Start, .justify = FlexJustify::Start, .gap = colGap,
+                      .width = kNotchContentW, .height = kNotchContentH});
+  auto* rowPtr = static_cast<Flex*>(t->addChild(std::move(row)));
+  d.notchHomeRow = rowPtr;
+
+  // ---- Column 1: Clock & Weather (bottom-aligned, 16px padding) ----
+  {
+    auto c = cardColumn(colW1, cardH, 16.0F, 10.0F, FlexAlign::Start, FlexJustify::End);
+    auto* cr = c.get();
+    d.homeTime = static_cast<Label*>(cr->addChild(ui::label({.text = "11:21 AM", .fontSize = 36.0F,
+                                                              .fontWeight = FontWeight::Bold,
+                                                              .color = ColorSpec{.fixed = kNotchText}})));
+    d.homeDate = static_cast<Label*>(cr->addChild(ui::label({.text = "Saturday, 28 November", .fontSize = 14.0F,
+                                                             .color = ColorSpec{.fixed = kNotchTextMuted}})));
+    auto weatherRow = ui::row({.align = FlexAlign::Center, .gap = 8.0F});
+    auto* wr = weatherRow.get();
+    d.homeWeatherGlyph = static_cast<Glyph*>(wr->addChild(ui::glyph({.glyph = "sun", .glyphSize = 26.0F,
+                                                                     .color = ColorSpec{.fixed = kNotchText}})));
+    d.homeWeatherTemp = static_cast<Label*>(wr->addChild(ui::label({.text = "26°", .fontSize = 15.0F,
+                                                                     .fontWeight = FontWeight::Bold,
+                                                                     .color = ColorSpec{.fixed = kNotchText}})));
+    d.homeWeatherCondition = static_cast<Label*>(wr->addChild(ui::label({.text = "Mostly clear", .fontSize = 14.0F,
+                                                                          .color = ColorSpec{.fixed = kNotchText}})));
+    cr->addChild(std::move(weatherRow));
+    d.homeWeatherHighLow = static_cast<Label*>(cr->addChild(ui::label({.text = "H 30°  L 22°", .fontSize = 12.0F,
+                                                                        .color = ColorSpec{.fixed = kNotchTextMuted}})));
+    d.homeWeatherLocation = static_cast<Label*>(cr->addChild(ui::label({.text = "Malang", .fontSize = 12.0F,
+                                                                        .color = ColorSpec{.fixed = kNotchTextMuted}})));
+    rowPtr->addChild(std::move(c));
+  }
+
+  // ---- Column 2: Mini Media Player (absolute centered layout, 315x204) ----
+  {
+    auto c = cardColumn(colW2, cardH, 0.0F, 0.0F, FlexAlign::Start, FlexJustify::Start);
+    auto* cr = c.get();
+
+    // Absolute content container filling the card; children are placed explicitly.
+    auto mediaContent = ui::node({.x = 0.0F, .y = 0.0F, .width = colW2, .height = cardH,
+                                  .participatesInLayout = false});
+    auto* mc = mediaContent.get();
+
+    // Top row: 76x76 album art at (16, 20); title/artist/album beside it.
+    auto albumArt = ui::image({.fit = ImageFit::Cover, .radius = 12.0F, .width = 76.0F, .height = 76.0F});
+    albumArt->setVisible(true);
+    albumArt->setPosition(16.0F, 20.0F);
+    d.homeAlbumArt = static_cast<Image*>(mc->addChild(std::move(albumArt)));
+
+    d.homeMediaTitle = static_cast<Label*>(mc->addChild(ui::label({.text = "Track Title", .fontSize = 15.0F,
+                                                                   .fontWeight = FontWeight::Bold,
+                                                                   .color = ColorSpec{.fixed = kNotchText},
+                                                                   .maxWidth = 195.0F, .maxLines = 1,
+                                                                   .ellipsize = TextEllipsize::End})));
+    d.homeMediaTitle->setPosition(104.0F, 26.0F);
+
+    d.homeMediaArtist = static_cast<Label*>(mc->addChild(ui::label({.text = "Artist Name", .fontSize = 13.0F,
+                                                                    .color = ColorSpec{.fixed = kNotchTextMuted},
+                                                                    .maxWidth = 195.0F, .maxLines = 1,
+                                                                    .ellipsize = TextEllipsize::End})));
+    d.homeMediaArtist->setPosition(104.0F, 48.0F);
+
+    d.homeMediaAlbum = static_cast<Label*>(mc->addChild(ui::label({.text = "", .fontSize = 12.0F,
+                                                                   .color = ColorSpec{.fixed = kNotchTextMuted},
+                                                                   .maxWidth = 195.0F, .maxLines = 1,
+                                                                   .ellipsize = TextEllipsize::End,
+                                                                   .visible = false})));
+    d.homeMediaAlbum->setPosition(104.0F, 70.0F);
+
+    // Middle transport row (y = 114): 34x34 hover pills at x = 88 / 141 / 194.
+    auto btnPrev = this->makeHoverButton(instance, "player-track-prev", &d.homeMediaPrev,
+                                         [transportClick] { transportClick("previous"); }, 34.0F, 24.0F);
+    btnPrev->setPosition(88.0F, 114.0F);
+    mc->addChild(std::move(btnPrev));
+    auto btnPlay = this->makeHoverButton(instance, "player-pause", &d.homeMediaPlayPause,
+                                         [transportClick] { transportClick("playPause"); }, 34.0F, 26.0F);
+    btnPlay->setPosition(141.0F, 114.0F);
+    mc->addChild(std::move(btnPlay));
+    auto btnNext = this->makeHoverButton(instance, "player-track-next", &d.homeMediaNext,
+                                         [transportClick] { transportClick("next"); }, 34.0F, 24.0F);
+    btnNext->setPosition(194.0F, 114.0F);
+    mc->addChild(std::move(btnNext));
+
+    // Bottom volume row (y = 162): volume-2 glyph + slider + right-aligned pct.
+    d.homeMediaVolIcon = static_cast<Glyph*>(mc->addChild(ui::glyph({.glyph = "volume-2", .glyphSize = 18.0F,
+                                                                     .color = ColorSpec{.fixed = kNotchText}})));
+    d.homeMediaVolIcon->setPosition(18.0F, 162.0F);
+
+    d.homeMediaVolume = static_cast<Slider*>(mc->addChild(ui::slider({
+        .minValue = 0.0F,
+        .maxValue = 1.0F,
+        .step = 0.01F,
+        .value = 0.6F,
+        .trackHeight = Style::sliderTrackHeight,
+        .thumbSize = Style::sliderThumbSize,
+        .controlHeight = Style::controlHeightSm,
+        .onValueChanged = [this, &d](double value) {
+          if (m_mpris != nullptr) {
+            auto ap = m_mpris->activePlayer();
+            if (ap.has_value()) {
+              m_mpris->setVolume(ap->busName, value);
+              return;
+            }
+          }
+          if (m_audio != nullptr) {
+            m_audio->setVolume(static_cast<float>(value));
+          }
+        },
+        .onDragEnd = [this, &d] {
+          if (m_mpris != nullptr) {
+            auto ap = m_mpris->activePlayer();
+            if (ap.has_value() && d.homeMediaVolume != nullptr) {
+              m_mpris->setVolume(ap->busName, d.homeMediaVolume->value());
+              return;
+            }
+          }
+          if (m_audio != nullptr && d.homeMediaVolume != nullptr) {
+            m_audio->setVolume(static_cast<float>(d.homeMediaVolume->value()));
+          }
+        },
+    })));
+    d.homeMediaVolume->setPosition(46.0F, 162.0F);
+    d.homeMediaVolume->setSize(206.0F, Style::controlHeightSm);
+    d.homeMediaVolume->setFillColor(ColorSpec{.fixed = kNotchText});
+
+    d.homeMediaVolumePct = static_cast<Label*>(mc->addChild(ui::label({.text = "65%", .fontSize = 12.0F,
+                                                                       .color = ColorSpec{.fixed = kNotchTextMuted}})));
+    d.homeMediaVolumePct->setPosition(260.0F, 162.0F);
+
+    // Idle group: shown when no MPRIS session is active ("Nothing Playing" / "Idle").
+    // Added with participatesInLayout=false so Flex doesn't try to lay it out vertically;
+    // children are positioned absolutely inside Column 2 (315x204 card).
+    {
+      auto idleGroup = ui::node({.x = 0.0F, .y = 0.0F, .width = colW2, .height = cardH,
+                                 .participatesInLayout = false});
+      auto* ig = idleGroup.get();
+      d.homeIdleGlyph = static_cast<Glyph*>(ig->addChild(ui::glyph({.glyph = "disc", .glyphSize = 48.0F,
+                                                                    .color = ColorSpec{.fixed = kNotchTextMuted}})));
+      d.homeIdleGlyph->setPosition(46.0F, 76.0F);
+      d.homeIdleTitle = static_cast<Label*>(ig->addChild(ui::label({.text = "Nothing Playing", .fontSize = 15.0F,
+                                                                    .fontWeight = FontWeight::Bold,
+                                                                    .color = ColorSpec{.fixed = kNotchText}})));
+      d.homeIdleTitle->setPosition(112.0F, 78.0F);
+      d.homeIdleSubtitle = static_cast<Label*>(ig->addChild(ui::label({.text = "Idle", .fontSize = 13.0F,
+                                                                       .color = ColorSpec{.fixed = kNotchTextMuted}})));
+      d.homeIdleSubtitle->setPosition(112.0F, 100.0F);
+      d.homeIdleGroup = static_cast<Node*>(cr->addChild(std::move(idleGroup)));
+      d.homeIdleGroup->setVisible(false);
+    }
+
+    cr->addChild(std::move(mediaContent));
+    rowPtr->addChild(std::move(c));
+  }
+
+  // ---- Column 3: Audio & Brightness (two equal stacked cards) ----
+  {
+    auto c3 = ui::column({.gap = 12.0F, .width = colW3, .height = cardH});
+    // Card 3a: Audio Output & Input (two rows: Speaker Output + Microphone Input).
+    auto c3a = cardColumn(colW3, 128.0F, 12.0F, 10.0F, FlexAlign::Center, FlexJustify::Start);
+    auto* c3ar = c3a.get();
+
+    // Row 1: Speaker Output — mute toggle + volume slider + pct + dots-vertical button.
+    {
+      auto outputRow = ui::row({.align = FlexAlign::Center, .gap = 10.0F});
+      auto* r = outputRow.get();
+
+      auto muteBtn = this->makeHoverButton(instance, "volume", &d.homeVolumeMuteGlyph,
+          [this]() {
+            if (m_audio == nullptr) return;
+            const bool muted = m_audio->defaultSink() != nullptr && m_audio->defaultSink()->muted;
+            m_audio->setMuted(!muted);
+          },
+          20.0F, 20.0F);
+      r->addChild(std::move(muteBtn));
+
+      d.homeVolumeSlider = static_cast<Slider*>(r->addChild(ui::slider({
+          .minValue = 0.0F, .maxValue = 1.0F, .step = 0.01F, .value = 0.65F,
+          .trackHeight = Style::sliderTrackHeight, .thumbSize = Style::sliderThumbSize,
+          .controlHeight = Style::controlHeight, .flexGrow = 1.0F,
+          .onValueChanged = [this](double value) {
+            if (m_audio != nullptr) m_audio->setVolume(static_cast<float>(value));
+          },
+          .onDragEnd = [] {},
+      })));
+      d.homeVolumeSlider->setFillColor(ColorSpec{.fixed = kNotchText});
+
+      d.homeVolumePct = static_cast<Label*>(r->addChild(ui::label({.text = "65%", .fontSize = 12.0F,
+                                                                     .color = ColorSpec{.fixed = kNotchTextMuted}})));
+
+      auto sinkDotsBtn = this->makeHoverButton(instance, "dots-vertical", &d.homeSinkChevronGlyph,
+          [this, &instance, &d]() { openNotchSinkDropdown(instance, d.homeSinkChevronGlyph); },
+          26.0F, 16.0F);
+      r->addChild(std::move(sinkDotsBtn));
+
+      c3ar->addChild(std::move(outputRow));
+    }
+
+    // Row 2: Microphone Input — mute toggle + mic slider + pct + dots-vertical button.
+    {
+      auto micRow = ui::row({.align = FlexAlign::Center, .gap = 10.0F});
+      auto* r = micRow.get();
+
+      auto micMuteBtn = this->makeHoverButton(instance, "microphone", &d.homeMicMuteGlyph,
+          [this]() {
+            if (m_audio == nullptr) return;
+            const bool muted = m_audio->defaultSource() != nullptr && m_audio->defaultSource()->muted;
+            m_audio->setMicMuted(!muted);
+          },
+          20.0F, 20.0F);
+      r->addChild(std::move(micMuteBtn));
+
+      d.homeMicSlider = static_cast<Slider*>(r->addChild(ui::slider({
+          .minValue = 0.0F, .maxValue = 1.0F, .step = 0.01F, .value = 0.65F,
+          .trackHeight = Style::sliderTrackHeight, .thumbSize = Style::sliderThumbSize,
+          .controlHeight = Style::controlHeight, .flexGrow = 1.0F,
+          .onValueChanged = [this](double value) {
+            if (m_audio != nullptr) {
+              const auto* src = m_audio->defaultSource();
+              if (src != nullptr) m_audio->setSourceVolume(src->id, static_cast<float>(value));
+            }
+          },
+          .onDragEnd = [] {},
+      })));
+      d.homeMicSlider->setFillColor(ColorSpec{.fixed = kNotchText});
+
+      d.homeMicPct = static_cast<Label*>(r->addChild(ui::label({.text = "65%", .fontSize = 12.0F,
+                                                                   .color = ColorSpec{.fixed = kNotchTextMuted}})));
+
+      auto sourceDotsBtn = this->makeHoverButton(instance, "dots-vertical", &d.homeSourceChevronGlyph,
+          [this, &instance, &d]() { openNotchSourceDropdown(instance, d.homeSourceChevronGlyph); },
+          26.0F, 16.0F);
+      r->addChild(std::move(sourceDotsBtn));
+
+      c3ar->addChild(std::move(micRow));
+    }
+
+    c3->addChild(std::move(c3a));
+// Card 3b: brightness row — glyph, slider, and readout in one centered horizontal row.
+    auto c3b = cardColumn(colW3, 64.0F, 12.0F, 10.0F, FlexAlign::Center, FlexJustify::Start);
+    auto* c3br = c3b.get();
+    auto brightRow = ui::row({.align = FlexAlign::Center, .gap = 10.0F, .height = 64.0F});
+    auto* br = brightRow.get();
+    d.homeBrightnessGlyph = static_cast<Glyph*>(br->addChild(ui::glyph({.glyph = "brightness", .glyphSize = 18.0F,
+                                                                          .color = ColorSpec{.fixed = kNotchText}})));
+    d.homeBrightnessSlider = static_cast<Slider*>(br->addChild(ui::slider({
+        .minValue = 0.0F,
+        .maxValue = 1.0F,
+        .step = 0.01F,
+        .value = 0.55F,
+        .trackHeight = Style::sliderTrackHeight,
+        .thumbSize = Style::sliderThumbSize,
+        .controlHeight = Style::controlHeight,
+        .flexGrow = 1.0F,
+        .onValueChanged = [this](double value) {
+          if (m_brightness != nullptr) {
+            const auto& displays = m_brightness->displays();
+            if (!displays.empty()) {
+              m_brightness->setBrightness(displays.front().id, static_cast<float>(value));
+            } else {
+              m_brightness->setAllBrightness(static_cast<float>(value));
+            }
+          }
+        },
+        .onDragEnd = [] {},
+    })));
+    d.homeBrightnessSlider->setFillColor(ColorSpec{.fixed = kNotchText});
+    d.homeBrightnessPct = static_cast<Label*>(br->addChild(ui::label({.text = "72%", .fontSize = 12.0F,
+                                                                        .color = ColorSpec{.fixed = kNotchTextMuted}})));
+    c3br->addChild(std::move(brightRow));
+    c3->addChild(std::move(c3b));
+    rowPtr->addChild(std::move(c3));
+  }
+
+  // ---- Column 4: Bluetooth ----
+  {
+    auto c = cardColumn(colW4, cardH, 0.0F, 0.0F, FlexAlign::Start, FlexJustify::Start);
+    auto* cr = c.get();
+
+    // Absolute content container filling the card; children are placed explicitly.
+    auto btContent = ui::node({.x = 0.0F, .y = 0.0F, .width = colW4, .height = cardH,
+                               .participatesInLayout = false});
+    auto* bc = btContent.get();
+
+    // Header row (y = 12, h = 26): "BLU..." label + centered refresh + settings icons.
+    d.bluetoothHeader = static_cast<Label*>(bc->addChild(ui::label({.text = "BLUETOOTH", .fontSize = 11.0F,
+                                                                     .fontWeight = FontWeight::Bold,
+                                                                     .color = ColorSpec{.fixed = kNotchTextMuted},
+                                                                     .maxWidth = 44.0F,
+                                                                     .maxLines = 1,
+                                                                     .ellipsize = TextEllipsize::End})));
+    d.bluetoothHeader->setPosition(12.0F, 18.0F);
+
+    auto btnRefresh = this->makeHoverButton(instance, "refresh", &d.bluetoothRefreshGlyph,
+        [this]() {
+          if (m_bluetooth == nullptr) return;
+          if (m_bluetooth->state().discovering) {
+            m_bluetooth->stopDiscovery();
+          } else {
+            m_bluetooth->startDiscovery();
+          }
+        },
+        26.0F, 14.0F);
+    btnRefresh->setPosition(84.0F, 12.0F);
+    bc->addChild(std::move(btnRefresh));
+
+    auto btnSettings = this->makeHoverButton(instance, "settings", &d.bluetoothSettingsGlyph,
+        [this]() {
+          if (m_bluetooth == nullptr) return;
+          if (!m_bluetooth->state().powered) {
+            m_bluetooth->setPowered(true);
+          } else {
+            kLog.info("bluetooth settings");
+          }
+        },
+        26.0F, 14.0F);
+    btnSettings->setPosition(112.0F, 12.0F);
+    bc->addChild(std::move(btnSettings));
+
+    // Device list container (y = 46): rows rendered at row * 34 inside it.
+    d.bluetoothList = static_cast<Node*>(bc->addChild(ui::node({.x = 10.0F, .y = 46.0F,
+                                                                .width = 128.0F, .height = 154.0F,
+                                                                .participatesInLayout = false})));
+    d.bluetoothEmpty = static_cast<Label*>(d.bluetoothList->addChild(ui::label({.text = "No paired devices",
+                                                                                 .fontSize = 13.0F,
+                                                                                 .color = ColorSpec{.fixed = kNotchTextMuted}})));
+    d.bluetoothEmpty->setPosition(0.0F, 0.0F);
+
+    cr->addChild(std::move(btContent));
+    rowPtr->addChild(std::move(c));
+  }
+}
+
+
+void Bar::openNotchSinkDropdown(BarInstance& instance, Node* anchorNode) {
+  if (m_audio == nullptr || m_notchSinkPopup == nullptr || instance.surface == nullptr) {
+    return;
+  }
+  wl_surface* surface = instance.surface->wlSurface();
+  if (m_notchSinkPopup->isOpen()) {
+    m_notchSinkPopup->close();
+    PanelManager::instance().clearActivePopup();
+    endAttachedPopup(surface);
+    return;
+  }
+  auto* d = &instance.notchDashboard;
+  Node* anchor = anchorNode != nullptr ? anchorNode : d->soundSinkChevronGlyph;
+  if (anchor == nullptr) {
+    return;
+  }
+
+  const auto& sinks = m_audio->state().sinks;
+  const auto* cur = m_audio->defaultSink();
+  std::vector<ContextMenuControlEntry> entries;
+  entries.reserve(sinks.size());
+  for (const auto& sink : sinks) {
+    entries.push_back(ContextMenuControlEntry{
+        .id = static_cast<std::int32_t>(sink.id),
+        .label = audioDeviceLabel(sink),
+        .checkmark = true,
+        .toggleState = (cur != nullptr && sink.id == cur->id) ? 1 : 0,
+    });
+  }
+  if (entries.empty()) {
+    return;
+  }
+
+  float anchorX = 0.0F;
+  float anchorY = 0.0F;
+  Node::absolutePosition(anchor, anchorX, anchorY);
+
+  beginAttachedPopup(surface);
+  PanelManager::instance().setActivePopup(m_notchSinkPopup.get());
+
+  m_notchSinkPopup->setOnActivate([this, surface](const ContextMenuControlEntry& entry) {
+    if (m_audio == nullptr) {
+      return;
+    }
+    m_audio->setDefaultSink(static_cast<std::uint32_t>(std::max<std::int32_t>(0, entry.id)));
+    m_notchSinkPopup->close();
+    PanelManager::instance().clearActivePopup();
+    endAttachedPopup(surface);
+  });
+
+  m_notchSinkPopup->setOnDismissed([this, surface] {
+    PanelManager::instance().clearActivePopup();
+    endAttachedPopup(surface);
+  });
+
+  const float scale = static_cast<float>(instance.scale);
+  m_notchSinkPopup->open(ContextMenuPopupRequest{
+      .entries = std::move(entries),
+      .minMenuWidth = 240.0F * scale,
+      .maxMenuWidth = 420.0F * scale,
+      .maxVisible = 10,
+      .anchor = PopupAnchorRect{
+          .x = static_cast<std::int32_t>(anchorX),
+          .y = static_cast<std::int32_t>(anchorY),
+          .width = 26,
+          .height = 26,
+      },
+      .parent = PopupSurfaceParent{
+          .attach = m_platform->layerShell().popupAttach(instance.surface->layerSurface()),
+          .output = instance.output,
+      },
+      .pointerParentSurface = surface,
+  });
+  if (!m_notchSinkPopup->isOpen()) {
+    PanelManager::instance().clearActivePopup();
+    endAttachedPopup(surface);
+    return;
+  }
+}
+
+void Bar::openNotchSourceDropdown(BarInstance& instance, Node* anchorNode) {
+  if (m_audio == nullptr || m_notchSourcePopup == nullptr || instance.surface == nullptr) {
+    return;
+  }
+  wl_surface* surface = instance.surface->wlSurface();
+  if (m_notchSourcePopup->isOpen()) {
+    m_notchSourcePopup->close();
+    PanelManager::instance().clearActivePopup();
+    endAttachedPopup(surface);
+    return;
+  }
+  auto* d = &instance.notchDashboard;
+  Node* anchor = anchorNode != nullptr ? anchorNode : d->soundSinkChevronGlyph;
+  if (anchor == nullptr) {
+    return;
+  }
+
+  const auto& sources = m_audio->state().sources;
+  const auto* cur = m_audio->defaultSource();
+  std::vector<ContextMenuControlEntry> entries;
+  entries.reserve(sources.size());
+  for (const auto& source : sources) {
+    entries.push_back(ContextMenuControlEntry{
+        .id = static_cast<std::int32_t>(source.id),
+        .label = audioDeviceLabel(source),
+        .checkmark = true,
+        .toggleState = (cur != nullptr && source.id == cur->id) ? 1 : 0,
+    });
+  }
+  if (entries.empty()) {
+    return;
+  }
+
+  float anchorX = 0.0F;
+  float anchorY = 0.0F;
+  Node::absolutePosition(anchor, anchorX, anchorY);
+
+  beginAttachedPopup(surface);
+  PanelManager::instance().setActivePopup(m_notchSourcePopup.get());
+
+  m_notchSourcePopup->setOnActivate([this, surface](const ContextMenuControlEntry& entry) {
+    if (m_audio == nullptr) {
+      return;
+    }
+    m_audio->setDefaultSource(static_cast<std::uint32_t>(std::max<std::int32_t>(0, entry.id)));
+    m_notchSourcePopup->close();
+    PanelManager::instance().clearActivePopup();
+    endAttachedPopup(surface);
+  });
+
+  m_notchSourcePopup->setOnDismissed([this, surface] {
+    PanelManager::instance().clearActivePopup();
+    endAttachedPopup(surface);
+  });
+
+  const float scale = static_cast<float>(instance.scale);
+  m_notchSourcePopup->open(ContextMenuPopupRequest{
+      .entries = std::move(entries),
+      .minMenuWidth = 240.0F * scale,
+      .maxMenuWidth = 420.0F * scale,
+      .maxVisible = 10,
+      .anchor = PopupAnchorRect{
+          .x = static_cast<std::int32_t>(anchorX),
+          .y = static_cast<std::int32_t>(anchorY),
+          .width = 26,
+          .height = 26,
+      },
+      .parent = PopupSurfaceParent{
+          .attach = m_platform->layerShell().popupAttach(instance.surface->layerSurface()),
+          .output = instance.output,
+      },
+      .pointerParentSurface = surface,
+  });
+  if (!m_notchSourcePopup->isOpen()) {
+    PanelManager::instance().clearActivePopup();
+    endAttachedPopup(surface);
+    return;
+  }
+}
+
+void Bar::animateNotchHoverPill(BarInstance& instance, Box* pill, bool hovered) {
+  if (pill == nullptr) {
+    return;
+  }
+  float from = instance.m_notchPillHover[pill]; // inserts 0.0F for a new pill
+  float to = hovered ? 1.0F : 0.0F;
+  if (from == to) {
+    return;
+  }
+  instance.animations.cancelForOwner(pill);
+  instance.animations.animate(
+      from, to, 140.0F, Easing::EaseOutCubic,
+      [inst = &instance, pill](float v) {
+        inst->m_notchPillHover[pill] = v;
+        pill->setVisible(v > 0.001F);
+        pill->setFill(scaleAlpha(ColorSpec{.fixed = kNotchPill}, v));
+      },
+      {}, pill);
+  if (instance.surface != nullptr) {
+    instance.surface->requestRedraw();
+  }
+}
+
+Glyph* Bar::notchHoverIcon(BarInstance& instance, Node* parent, float x, float y, float size,
+                           const std::string& glyphName, Color color, std::function<void()> onClick,
+                           Box** outPill, InputArea** outArea) {
+  const float pad = 6.0F;
+  const float pillSize = size + pad * 2.0F;
+  auto pill = ui::box({.fill = scaleAlpha(ColorSpec{.fixed = kNotchPill}, 0.0F),
+                       .radius = pillSize * 0.5F, .width = pillSize, .height = pillSize});
+  pill->setPosition(x - pad, y - pad);
+  pill->setVisible(false);
+  auto* pillPtr = static_cast<Box*>(parent->addChild(std::move(pill)));
+  if (outPill != nullptr) {
+    *outPill = pillPtr;
+  }
+  auto g = ui::glyph({.glyph = glyphName, .glyphSize = size, .color = ColorSpec{.fixed = color}});
+  auto* glyph = static_cast<Glyph*>(parent->addChild(std::move(g)));
+  glyph->setPosition(x, y);
+  auto area = ui::inputArea({.x = x, .y = y, .width = size, .height = size,
+                             .onEnter = [this, inst = &instance, pillPtr](const InputArea::PointerData&) {
+                               if (inst != nullptr) {
+                                 this->animateNotchHoverPill(*inst, pillPtr, true);
+                               }
+                             },
+                             .onLeave = [this, inst = &instance, pillPtr]() {
+                               if (inst != nullptr) {
+                                 this->animateNotchHoverPill(*inst, pillPtr, false);
+                               }
+                             },
+                             .onClick = notchVoidClick(std::move(onClick))});
+  auto* areaPtr = static_cast<InputArea*>(area.get());
+  parent->addChild(std::move(area));
+  if (outArea != nullptr) {
+    *outArea = areaPtr;
+  }
+  return glyph;
+}
+
+std::unique_ptr<Flex> Bar::makeHoverButton(BarInstance& instance, const std::string& glyphName,
+                                           Glyph** outGlyph, std::function<void()> onClick,
+                                           float btn, float glyphSize) {
+  ui::FlexProps colProps;
+  colProps.align = FlexAlign::Center;
+  colProps.justify = FlexJustify::Center;
+  colProps.width = btn;
+  colProps.height = btn;
+  auto col = ui::column(colProps);
+  auto* colPtr = static_cast<Flex*>(col.get());
+  auto pill = ui::box({.fill = scaleAlpha(ColorSpec{.fixed = kNotchPill}, 0.0F),
+                       .radius = btn * 0.5F, .width = btn, .height = btn,
+                       .participatesInLayout = false});
+  pill->setPosition(0.0F, 0.0F);
+  pill->setVisible(false);
+  auto* pillPtr = static_cast<Box*>(colPtr->addChild(std::move(pill)));
+  auto g = ui::glyph({.glyph = glyphName, .glyphSize = glyphSize, .color = ColorSpec{.fixed = kNotchText}});
+  auto* glyph = g ? static_cast<Glyph*>(colPtr->addChild(std::move(g))) : nullptr;
+  // Fallback to a visible placeholder if glyph not found
+  if (!glyph) {
+    auto fallback = ui::glyph({.glyph = "circle", .glyphSize = glyphSize, .color = ColorSpec{.fixed = kNotchText}});
+    glyph = fallback ? static_cast<Glyph*>(colPtr->addChild(std::move(fallback))) : nullptr;
+  }
+  if (outGlyph != nullptr) {
+    *outGlyph = glyph;
+  }
+  auto area = ui::inputArea({.x = 0.0F, .y = 0.0F, .width = btn, .height = btn,
+                             .participatesInLayout = false,
+                             .onEnter = [this, inst = &instance, pillPtr](const InputArea::PointerData&) {
+                               if (inst != nullptr) {
+                                 this->animateNotchHoverPill(*inst, pillPtr, true);
+                               }
+                             },
+                             .onLeave = [this, inst = &instance, pillPtr]() {
+                               if (inst != nullptr) {
+                                 this->animateNotchHoverPill(*inst, pillPtr, false);
+                               }
+                             },
+                             .onClick = notchVoidClick(std::move(onClick))});
+  colPtr->addChild(std::move(area));
+  return col;
+}
+
+void Bar::buildNotchTabMusic(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  Node* t = d.tabs[1];
+
+  // Album Artwork (164x164, radius 14)
+  auto musicArt = ui::image({.fit = ImageFit::Cover, .radius = 14.0F, .width = 164.0F, .height = 164.0F});
+  musicArt->setPosition(16.0F, 16.0F);
+  musicArt->setVisible(true);
+  d.musicAlbumArt = static_cast<Image*>(t->addChild(std::move(musicArt)));
+
+  // Track Title
+  d.musicTitle = static_cast<Label*>(t->addChild(ui::label({.text = "Track Title", .fontSize = 18.0F,
+                                                            .fontWeight = FontWeight::Bold,
+                                                            .color = ColorSpec{.fixed = kNotchText},
+                                                            .maxWidth = 460.0F, .maxLines = 1,
+                                                            .ellipsize = TextEllipsize::End})));
+  d.musicTitle->setPosition(200.0F, 16.0F);
+
+  // Artist Name
+  d.musicArtist = static_cast<Label*>(t->addChild(ui::label({.text = "Artist Name", .fontSize = 14.0F,
+                                                              .color = ColorSpec{.fixed = kNotchTextMuted},
+                                                              .maxWidth = 460.0F, .maxLines = 1,
+                                                              .ellipsize = TextEllipsize::End})));
+  d.musicArtist->setPosition(200.0F, 40.0F);
+
+  // Album Name (hidden until updateNotchContent supplies real album/player info).
+  d.musicAlbum = static_cast<Label*>(t->addChild(ui::label({.text = "", .fontSize = 12.0F,
+                                                             .color = ColorSpec{.fixed = kNotchTextMuted},
+                                                              .maxWidth = 460.0F, .maxLines = 1,
+                                                              .ellipsize = TextEllipsize::End,
+                                                              .visible = false})));
+  d.musicAlbum->setPosition(200.0F, 58.0F);
+
+  // Seek Slider & Timestamps
+  d.musicSeek = static_cast<Slider*>(t->addChild(ui::slider({
+      .minValue = 0.0F,
+      .maxValue = 1.0F,
+      .step = 0.01F,
+      .value = 0.0F,
+      .trackHeight = Style::sliderTrackHeight,
+      .thumbSize = Style::sliderThumbSize,
+      .controlHeight = Style::controlHeightSm,
+      .width = 460.0F,
+      .onDragEnd = [this, &d] {
+        if (m_mpris == nullptr) return;
+        auto ap = m_mpris->activePlayer();
+        if (ap.has_value() && d.musicSeek != nullptr) {
+          m_mpris->setPosition(ap->busName, static_cast<int64_t>(d.musicSeek->value() * 1e6));
+        }
+      },
+  })));
+  d.musicSeek->setPosition(200.0F, 78.0F);
+
+  d.musicElapsed = static_cast<Label*>(t->addChild(ui::label({.text = "00:00", .fontSize = 11.0F,
+                                                               .color = ColorSpec{.fixed = kNotchTextMuted}})));
+  d.musicElapsed->setPosition(200.0F, 102.0F);
+
+  d.musicRemaining = static_cast<Label*>(t->addChild(ui::label({.text = "-00:00", .fontSize = 11.0F,
+                                                                 .color = ColorSpec{.fixed = kNotchTextMuted},
+                                                                 .textAlign = TextAlign::End})));
+  d.musicRemaining->setPosition(616.0F, 102.0F);
+d.musicRemaining->setSize(44.0F, 14.0F);
+
+  // Transport Controls at y=124 - manually position 5 buttons across 460px width
+  auto transportClick = [this](const char* method) {
+    if (m_mpris == nullptr) {
+      return;
+    }
+    auto ap = m_mpris->activePlayer();
+    if (!ap.has_value()) {
+      return;
+    }
+    if (std::string(method) == "previous") {
+      m_mpris->previous(ap->busName);
+    } else if (std::string(method) == "playPause") {
+      m_mpris->playPause(ap->busName);
+    } else if (std::string(method) == "next") {
+      m_mpris->next(ap->busName);
+    } else if (std::string(method) == "shuffle") {
+      // MPRIS doesn't have shuffle, but we can implement it if needed
+    } else if (std::string(method) == "repeat") {
+      // MPRIS doesn't have repeat, but we can implement it if needed
+    }
+  };
+  auto tc = transportClick;  // local copy for lambda capture
+  const float transportBtnY = 128.0F;
+  const float transportBtnStartX = 276.0F;
+  const float transportBtnSpacing = 68.0F; // tighter cluster: 276, 344, 412, 480, 548
+  const std::array<const char*, 5> transportGlyphs = {"arrows-shuffle", "player-track-prev", "player-pause", "player-track-next", "repeat"};
+  std::array<std::function<void()>, 5> transportActions = {
+    [tc] { tc("shuffle"); },
+    [tc] { tc("previous"); },
+    [tc] { tc("playPause"); },
+    [tc] { tc("next"); },
+    [tc] { tc("repeat"); }
+  };
+  const std::array<float, 5> transportBtnSizes = {18.0F, 24.0F, 26.0F, 24.0F, 18.0F};
+  for (std::size_t i = 0; i < 5; ++i) {
+    const float btnX = transportBtnStartX + static_cast<float>(i) * transportBtnSpacing;
+    auto btn = this->makeHoverButton(instance, transportGlyphs[i],
+                                     (i == 2) ? &d.musicPlayPause : nullptr,
+                                     transportActions[i], 34.0F, transportBtnSizes[i]);
+    btn->setPosition(btnX, transportBtnY);
+    t->addChild(std::move(btn));
+  }
+
+  // Music Volume Row: glyph at x=200, slider at x=230 w=396, pct at x=634, y=172.
+  d.musicVolumeMuteGlyph = static_cast<Glyph*>(t->addChild(ui::glyph({.glyph = "volume", .glyphSize = 18.0F,
+                                                                       .color = ColorSpec{.fixed = kNotchText}})));
+  d.musicVolumeMuteGlyph->setPosition(200.0F, 172.0F);
+  t->addChild(ui::inputArea({.x = 200.0F, .y = 172.0F, .width = 20.0F, .height = 20.0F,
+                             .participatesInLayout = false,
+                             .onClick = [this](const InputArea::PointerData&) {
+                               if (m_mpris != nullptr) {
+                                 auto ap = m_mpris->activePlayer();
+                                 if (ap.has_value()) {
+                                   const double curVol = ap->volume;
+                                   m_mpris->setVolume(ap->busName, curVol > 0.0 ? 0.0 : 1.0);
+                                   return;
+                                 }
+                               }
+                               if (m_audio != nullptr) {
+                                 const bool muted = m_audio->defaultSink() != nullptr && m_audio->defaultSink()->muted;
+                                 m_audio->setMuted(!muted);
+                               }
+                             }}));
+  d.musicVolume = static_cast<Slider*>(t->addChild(ui::slider({
+      .minValue = 0.0F,
+      .maxValue = 1.0F,
+      .step = 0.01F,
+      .value = 0.6F,
+      .trackHeight = Style::sliderTrackHeight,
+      .thumbSize = Style::sliderThumbSize,
+      .controlHeight = Style::controlHeightSm,
+      .width = 396.0F,
+      .onValueChanged = [this](double value) {
+        if (m_mpris != nullptr) {
+          auto ap = m_mpris->activePlayer();
+          if (ap.has_value()) {
+            m_mpris->setVolume(ap->busName, value);
+            return;
+          }
+        }
+        if (m_audio != nullptr) {
+          m_audio->setVolume(static_cast<float>(value));
+        }
+      },
+      .onDragEnd = [] {},
+  })));
+  d.musicVolume->setPosition(230.0F, 172.0F);
+  d.musicVolume->setFillColor(ColorSpec{.fixed = kNotchText});
+
+  d.musicVolumePct = static_cast<Label*>(t->addChild(ui::label({.text = "60%", .fontSize = 11.0F,
+                                                                  .color = ColorSpec{.fixed = kNotchTextMuted}})));
+  d.musicVolumePct->setPosition(634.0F, 172.0F);
+
+  // Right lyrics card: x=684, y=10, w=282, h=184 (684+282=966, 18px right margin)
+  auto lyricsCard = ui::box({.fill = ColorSpec{.fixed = kNotchCard}, .border = ColorSpec{.fixed = kNotchHairline},
+                             .borderWidth = 1.0F, .radius = 16.0F, .width = 282.0F, .height = 184.0F});
+  lyricsCard->setPosition(684.0F, 10.0F);
+  d.musicLyricsCard = static_cast<Box*>(t->addChild(std::move(lyricsCard)));
+  // Center the lyrics label manually (card is 282x184, label centered in it)
+  d.musicLyrics = static_cast<Label*>(d.musicLyricsCard->addChild(ui::label({.text = "No synced lyrics",
+                                                                             .fontSize = 13.0F,
+                                                                             .color = ColorSpec{.fixed = kNotchTextMuted},
+                                                                             .maxWidth = 262.0F,
+                                                                             .maxLines = 8,
+                                                                             .textAlign = TextAlign::Center})));
+  d.musicLyrics->setVisible(true);
+  d.musicLyrics->setPosition(10.0F, 70.0F);
+}
+
+void Bar::buildNotchTabClipboard(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  Node* t = d.tabs[2];
+
+  // Embed Noctalia's native ClipboardPanel (search, list, thumbnails, copy/pin/
+  // delete buttons, clear button, scrolling — all handled natively).
+  if (m_clipboardPanel == nullptr && m_clipboard != nullptr && m_asyncTextures != nullptr) {
+    m_clipboardPanel = std::make_unique<ClipboardPanel>(m_clipboard, m_config, m_asyncTextures);
+    m_clipboardPanel->setNotchCompactMode(true);
+    m_clipboardPanel->create();
+    if (auto root = m_clipboardPanel->releaseRoot()) {
+      root->setPosition(0.0F, 0.0F);
+      auto* rootPtr = root.get();
+      d.clipboardCards.push_back(rootPtr);
+      t->addChild(std::move(root));
+    }
+  }
+
+  // Size the panel root to fill the tab content area.
+  if (!d.clipboardCards.empty()) {
+    d.clipboardCards.front()->setSize(kNotchContentW, kNotchContentH);
+    d.clipboardCards.front()->setPosition(0.0F, 0.0F);
+  }
+}
+
+void Bar::buildNotchTabAlerts(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  Node* t = d.tabs[3];
+
+  // Header row: "N notifications" label + Clear all button.
+  d.alertsUnread = static_cast<Label*>(t->addChild(ui::label({.text = "0 notifications",
+                                                              .fontSize = 13.0F,
+                                                              .color = ColorSpec{.fixed = kNotchTextMuted}})));
+  d.alertsUnread->setPosition(16.0F, 10.0F);
+
+  auto clearAllBox = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
+                              .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
+                              .radius = 10.0F, .width = 96.0F, .height = 32.0F});
+  clearAllBox->setPosition(872.0F, 4.0F);
+  auto* clearAllBoxPtr = static_cast<Box*>(t->addChild(std::move(clearAllBox)));
+
+  // Hover pill (#222225, radius 10) added FIRST so it sits BEHIND the glyph and label.
+  auto clearHoverPill = ui::box({.fill = ColorSpec{.fixed = kNotchPill},
+                                 .radius = 10.0F, .width = 96.0F, .height = 32.0F,
+                                 .visible = false});
+  clearHoverPill->setPosition(0.0F, 0.0F);
+  auto* clearHoverPtr = static_cast<Box*>(clearAllBoxPtr->addChild(std::move(clearHoverPill)));
+
+  // Trash icon on the left side of the Clear all pill (on top of hover pill).
+  auto clearIcon = ui::glyph({.glyph = "trash", .glyphSize = 14.0F,
+                              .color = ColorSpec{.fixed = kNotchText}});
+  clearIcon->setPosition(12.0F, 9.0F);
+  clearAllBoxPtr->addChild(std::move(clearIcon));
+
+  // "Clear all" label inside the pill (on top of hover pill).
+  auto clearLabel = ui::label({.text = "Clear all", .fontSize = 13.0F,
+                               .color = ColorSpec{.fixed = kNotchText}});
+  clearLabel->setPosition(32.0F, 8.0F);
+  clearAllBoxPtr->addChild(std::move(clearLabel));
+
+  // Topmost InputArea hit-box covering the whole pill.
+  auto clearArea = ui::inputArea({.x = 0.0F, .y = 0.0F, .width = 96.0F, .height = 32.0F,
+                                  .onEnter = [clearHoverPtr](const InputArea::PointerData&) {
+                                    clearHoverPtr->setVisible(true);
+                                  },
+                                  .onLeave = [clearHoverPtr]() { clearHoverPtr->setVisible(false); },
+                                  .onClick = [this, &d](const InputArea::PointerData&) {
+                                    if (m_notifications != nullptr) m_notifications->clearHistory();
+                                    d.alertsCards.clear();
+                                    d.notificationsSnapshotHash.clear();
+                                  }});
+  clearAllBoxPtr->addChild(std::move(clearArea));
+
+  // Scrollable notification list container (below the header).
+  d.alertsList = static_cast<Node*>(t->addChild(ui::node({.x = 0.0F, .y = 44.0F,
+                                                           .width = kNotchContentW,
+                                                           .height = kNotchContentH - 44.0F,
+                                                           .clipChildren = true})));
+}
+
+void Bar::buildNotchTabShelf(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  Node* t = d.tabs[4];
+
+  // Top action pill bar (y=4, h=34): 6 action pills.
+  struct ShelfPill {
+    std::string glyph;
+    std::string label;
+    float x;
+    float w;
+    std::function<void()> onClick;
+  };
+  const std::array<ShelfPill, 6> pills = {{
+    ShelfPill{"plus", "Add", 16.0F, 84.0F, [this, &instance]() { shelfAddFiles(instance); }},
+    ShelfPill{"archive", "Zip", 108.0F, 76.0F, [this, &instance]() { shelfZip(instance); }},
+    ShelfPill{"folder", "Unzip", 192.0F, 88.0F, [this, &instance]() { shelfUnzip(instance); }},
+    ShelfPill{"photo", "Convert", 288.0F, 112.0F, [this, &instance]() { shelfConvert(instance); }},
+    ShelfPill{"crop", "Capture", 408.0F, 98.0F, [this, &instance]() { shelfCapture(instance); }},
+    ShelfPill{"trash", "Clear", 514.0F, 72.0F, [this, &instance]() { shelfClear(instance); }},
+  }};
+
+  for (const auto& pill : pills) {
+    const bool isConvert = (pill.glyph == "photo");
+    // Resolve pill index (0..5) so hover pills and button handles line up.
+    std::size_t idx = 0;
+    if (pill.glyph == "plus") idx = 0;
+    else if (pill.glyph == "archive") idx = 1;
+    else if (pill.glyph == "folder") idx = 2;
+    else if (pill.glyph == "photo") idx = 3;
+    else if (pill.glyph == "crop") idx = 4;
+    else if (pill.glyph == "trash") idx = 5;
+
+    // Card pill box (#141416, radius 10, 1px #2B2B2F border).
+    auto pillBox = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
+                            .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
+                            .radius = 10.0F, .width = pill.w, .height = 34.0F});
+    pillBox->setPosition(pill.x, 4.0F);
+    auto* pillBoxPtr = static_cast<Box*>(t->addChild(std::move(pillBox)));
+
+    // Animated hover pill (#222225, radius 10) sitting on top of the card fill.
+    auto hoverPill = ui::box({.fill = ColorSpec{.fixed = kNotchPill},
+                              .radius = 10.0F, .width = pill.w, .height = 34.0F,
+                              .visible = false});
+    hoverPill->setPosition(0.0F, 0.0F);
+    auto* hoverPtr = static_cast<Box*>(pillBoxPtr->addChild(std::move(hoverPill)));
+    d.shelfHoverPills[idx] = hoverPtr;
+
+    // Left icon: 14px Tabler glyph at x = 12, y = 10 (always present, including Clear).
+    auto pillGlyph = ui::glyph({.glyph = pill.glyph, .glyphSize = 14.0F,
+                                .color = ColorSpec{.fixed = kNotchText}});
+    pillGlyph->setPosition(12.0F, 10.0F);
+    pillBoxPtr->addChild(std::move(pillGlyph));
+
+    // Convert ▾: 12px chevron-down glyph on the right (x = 88, y = 11).
+    if (isConvert) {
+      auto chevronGlyph = ui::glyph({.glyph = "chevron-down", .glyphSize = 12.0F,
+                                     .color = ColorSpec{.fixed = kNotchText}});
+      chevronGlyph->setPosition(88.0F, 11.0F);
+      pillBoxPtr->addChild(std::move(chevronGlyph));
+    }
+
+    // Label: 13px rgbHex(0xFFFFFF) at y = 9, vertically centered on the same midline.
+    auto pillLabel = ui::label({.text = pill.label, .fontSize = 13.0F,
+                                .color = ColorSpec{.fixed = kNotchText}});
+    pillLabel->setPosition(32.0F, 9.0F);
+    pillLabel->setVisible(true);
+    pillBoxPtr->addChild(std::move(pillLabel));
+
+    // Topmost InputArea hit-box covering the whole pill: hover animation + click.
+    auto area = ui::inputArea({.x = 0.0F, .y = 0.0F, .width = pill.w, .height = 34.0F,
+                               .onEnter = [this, inst = &instance, hoverPtr](const InputArea::PointerData&) {
+                                 if (inst != nullptr) {
+                                   animateNotchHoverPill(*inst, hoverPtr, true);
+                                 }
+                               },
+                               .onLeave = [this, inst = &instance, hoverPtr]() {
+                                 if (inst != nullptr) {
+                                   animateNotchHoverPill(*inst, hoverPtr, false);
+                                 }
+                               },
+                               .onClick = [cb = pill.onClick](const InputArea::PointerData&) {
+                                 if (cb) {
+                                   cb();
+                                 }
+                               }});
+    pillBoxPtr->addChild(std::move(area));
+
+    // Store handle so layoutNotchDashboard can call .layout() on the pill box.
+    d.shelfPillButtons[idx] = pillBoxPtr;
+  }
+
+  // Scrollable staged-file grid container (y=46..204).
+  d.shelfGrid = static_cast<Node*>(t->addChild(ui::node({.x = 16.0F, .y = 46.0F,
+                                                          .width = kNotchContentW - 32.0F,
+                                                          .height = kNotchContentH - 50.0F,
+                                                          .clipChildren = true})));
+}
+
+void Bar::shelfScan() {
+  m_shelfFiles.clear();
+  if (!std::filesystem::exists(m_shelfDir)) {
+    return;
+  }
+  for (const auto& entry : std::filesystem::directory_iterator(m_shelfDir)) {
+    if (entry.is_regular_file()) {
+      m_shelfFiles.push_back(entry.path().filename().string());
+    }
+  }
+  std::sort(m_shelfFiles.begin(), m_shelfFiles.end());
+  m_shelfSerial++;
+}
+
+void Bar::shelfAddFiles(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  (void)d;
+  wl_surface* surface = instance.surface != nullptr ? instance.surface->wlSurface() : nullptr;
+  if (surface == nullptr) {
+    return;
+  }
+  // Ensure the notch is on the Shelf tab and expanded while files are picked.
+  setNotchActiveTab(instance, 4);
+  animateNotchExpand(instance, true);
+  beginAttachedPopup(surface);
+  instance.notchPinned = true;
+
+  // Also open the default file manager on the shelf dir so files can be dragged/copied in directly.
+  // Prefer a real file manager binary (not xdg-open, which can spawn a terminal for directories).
+  std::string shelfOpenCmd;
+  std::error_code ec;
+  if (std::filesystem::exists("/usr/bin/thunar", ec)) {
+    shelfOpenCmd = "thunar '" + shellQuote(m_shelfDir.string()) + "' 2>/dev/null &";
+  } else if (std::filesystem::exists("/usr/bin/nautilus", ec)) {
+    shelfOpenCmd = "nautilus '" + shellQuote(m_shelfDir.string()) + "' 2>/dev/null &";
+  } else if (std::filesystem::exists("/usr/bin/dolphin", ec)) {
+    shelfOpenCmd = "dolphin '" + shellQuote(m_shelfDir.string()) + "' 2>/dev/null &";
+  } else if (std::filesystem::exists("/usr/bin/nemo", ec)) {
+    shelfOpenCmd = "nemo '" + shellQuote(m_shelfDir.string()) + "' 2>/dev/null &";
+  } else if (std::filesystem::exists("/usr/bin/pcmanfm", ec)) {
+    shelfOpenCmd = "pcmanfm '" + shellQuote(m_shelfDir.string()) + "' 2>/dev/null &";
+  } else if (std::filesystem::exists("/usr/bin/caja", ec)) {
+    shelfOpenCmd = "caja '" + shellQuote(m_shelfDir.string()) + "' 2>/dev/null &";
+  } else {
+    shelfOpenCmd = "xdg-open '" + shellQuote(m_shelfDir.string()) + "' 2>/dev/null &";
+  }
+  std::system(shelfOpenCmd.c_str());
+
+// Extract all file:// URIs from a command's output (portal gdbus, wl-paste, etc.).
+auto extractUris = [](const std::string& out) -> std::vector<std::string> {
+  std::vector<std::string> uris;
+  std::size_t pos = 0;
+  const std::string prefix = "file://";
+  while ((pos = out.find(prefix, pos)) != std::string::npos) {
+    pos += prefix.size();
+    std::size_t end = pos;
+    while (end < out.size() && out[end] != '\'' && out[end] != '"' && out[end] != ','
+           && out[end] != ')' && out[end] != ']' && out[end] != '}' && out[end] != ' '
+           && out[end] != '\n' && out[end] != '\r' && out[end] != '\t') {
+      ++end;
+    }
+    std::string uri = out.substr(pos, end - pos);
+    while (!uri.empty() && (uri.back() == '\'' || uri.back() == '"' || uri.back() == ','
+                            || uri.back() == ')' || uri.back() == ']' || uri.back() == '}'
+                            || uri.back() == ' ' || uri.back() == '\n' || uri.back() == '\r'
+                            || uri.back() == '\t')) {
+      uri.pop_back();
+    }
+    if (!uri.empty()) {
+      uris.push_back(uri);
+    }
+    pos = end;
+  }
+  return uris;
+};
+
+// Read newline-separated paths from a popen command (runs off the main UI thread).
+auto runCommandLines = [](const char* cmd) -> std::vector<std::string> {
+  std::vector<std::string> out;
+  FILE* pipe = popen(cmd, "r");
+  if (pipe == nullptr) {
+    return out;
+  }
+  char buffer[4096];
+  std::string result;
+  while (fgets(buffer, sizeof(buffer), pipe) != nullptr) {
+    result += buffer;
+  }
+  pclose(pipe);
+  std::size_t start = 0;
+  while (start < result.size()) {
+    const std::size_t nl = result.find('\n', start);
+    std::string line = (nl == std::string::npos) ? result.substr(start) : result.substr(start, nl - start);
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+      line.pop_back();
+    }
+    if (!line.empty()) {
+      out.push_back(std::move(line));
+    }
+    if (nl == std::string::npos) {
+      break;
+    }
+    start = nl + 1;
+  }
+  return out;
+};
+
+std::weak_ptr<bool> guard = m_shelfAlive;
+std::thread([this, guard, surface, runCommandLines, extractUris] {
+    if (auto g = guard.lock(); !g) {
+      return;
+    }
+
+    // 1. Launch an interactive file/folder chooser off the main UI thread when + Add is clicked.
+    //    Prefer the XDG Desktop Portal FileChooser (works on Niri/Nautilus), then
+    //    zenity / kdialog / tkinter fallbacks. Clipboard paste is only a fallback here.
+    std::vector<std::string> paths;
+    std::error_code ecPortal;
+    {
+      std::string portalOut;
+      {
+        FILE* pipe = popen(
+            "gdbus call --session --dest org.freedesktop.portal.Desktop "
+            "--object-path /org/freedesktop/portal/desktop "
+            "--method org.freedesktop.portal.FileChooser.OpenFile '' "
+            "'Add Files or Folders to Shelf' "
+            "{'multiple': <true>, 'directory': <true>} 2>/dev/null",
+            "r");
+        if (pipe != nullptr) {
+          char buffer[4096];
+          while (fgets(buffer, sizeof(buffer), pipe) != nullptr) {
+            portalOut += buffer;
+          }
+          pclose(pipe);
+        }
+      }
+      auto portalUris = extractUris(portalOut);
+      for (const auto& uri : portalUris) {
+        if (uri.rfind("file://", 0) == 0) {
+          paths.push_back(uri.substr(7));
+        }
+      }
+    }
+    if (paths.empty() && std::filesystem::exists("/usr/bin/zenity", ecPortal)) {
+      paths = runCommandLines("zenity --file-selection --multiple --separator=\"\\n\" --title=\"Add to Shelf\" 2>/dev/null");
+    }
+    if (paths.empty() && std::filesystem::exists("/usr/bin/kdialog", ecPortal)) {
+      paths = runCommandLines("kdialog --getopenfilename --multiple 2>/dev/null");
+    }
+    if (paths.empty()) {
+      paths = runCommandLines(
+          "python3 -c 'import tkinter as tk, tkinter.filedialog as fd; r=tk.Tk(); r.withdraw(); "
+          "print(\"\\n\".join(fd.askopenfilenames()))' 2>/dev/null");
+    }
+
+    // 2. Fallback: paste file:// URIs already on the Wayland clipboard (Ctrl+C on a file in Nautilus/Files).
+    if (paths.empty()) {
+      std::string clipboardRaw;
+      {
+        auto clipboardLines = runCommandLines("wl-paste --type text/uri-list 2>/dev/null");
+        for (const auto& line : clipboardLines) {
+          if (!clipboardRaw.empty()) clipboardRaw += "\n";
+          clipboardRaw += line;
+        }
+      }
+      auto clipboardPaths = extractUris(clipboardRaw);
+      paths = std::move(clipboardPaths);
+    }
+
+    // 3. Fallback: save the latest clipboard image into the shelf dir.
+    if (paths.empty() && m_clipboard != nullptr) {
+      const auto& history = m_clipboard->history();
+      if (!history.empty()) {
+        auto uri = m_clipboard->imageDataUri(0);
+        if (uri.has_value() && !uri.value().empty()) {
+          const auto& latest = history[0];
+          if (!latest.data.empty()) {
+            std::string ts = std::to_string(std::time(nullptr));
+            std::string out = (m_shelfDir / ("clipboard_" + ts + ".png")).string();
+            std::ofstream ofs(out, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(latest.data.data()),
+                      static_cast<std::streamsize>(latest.data.size()));
+          }
+        }
+      }
+    }
+
+    // Copy imported files/folders into the shelf staging dir (recursive, overwrite).
+    std::error_code ecCopy;
+    const std::filesystem::copy_options opts =
+        std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing;
+    for (const auto& path : paths) {
+      std::filesystem::copy(path, m_shelfDir / std::filesystem::path(path).filename(), opts, ecCopy);
+    }
+    shelfScan();
+
+    // Back on the main thread: unlock the notch and refresh the cards.
+    DeferredCall::callLater([this, guard, surface] {
+      if (auto g = guard.lock(); !g) {
+        return;
+      }
+      if (auto* inst = instanceForSurface(surface); inst != nullptr) {
+        inst->notchPinned = false;
+        endAttachedPopup(surface);
+        m_shelfRefreshNeeded = true;
+        updateNotchShelf(*inst);
+      }
+    });
+  }).detach();
+}
+
+void Bar::shelfZip(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  std::vector<std::string> bases = d.shelfSelectedFiles.empty()
+                                       ? m_shelfFiles
+                                       : std::vector<std::string>(d.shelfSelectedFiles.begin(),
+                                                                  d.shelfSelectedFiles.end());
+  if (bases.empty()) {
+    return;
+  }
+  std::string outName;
+  if (bases.size() == 1) {
+    outName = std::filesystem::path(bases[0]).stem().string() + ".zip";
+  } else {
+    outName = "Archive_" + std::to_string(std::time(nullptr)) + ".zip";
+  }
+  std::string out = (m_shelfDir / outName).string();
+  std::string cmd = "cd " + m_shelfDir.string() + " && zip -r '" + shellQuote(out) + "' ";
+  for (const auto& base : bases) {
+    cmd += shellQuote(base) + " ";
+  }
+  cmd += "2>/dev/null";
+  std::system(cmd.c_str());
+  d.shelfSelectedFiles.clear();
+  d.shelfSelectionSerial++;
+  shelfScan();
+  updateNotchShelf(instance);
+}
+
+void Bar::shelfUnzip(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  std::vector<std::string> bases = d.shelfSelectedFiles.empty()
+                                       ? m_shelfFiles
+                                       : std::vector<std::string>(d.shelfSelectedFiles.begin(),
+                                                                  d.shelfSelectedFiles.end());
+  std::error_code ec;
+  for (const auto& base : bases) {
+    std::string ext = std::filesystem::path(base).extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
+    if (ext != ".zip" && ext != ".tar" && ext != ".gz" && ext != ".bz2" && ext != ".xz" && ext != ".tgz") {
+      continue;
+    }
+    std::string destDir = (m_shelfDir / (base + ".extracted")).string();
+    std::filesystem::create_directories(destDir, ec);
+    std::string cmd;
+    if (ext == ".zip") {
+      cmd = "cd " + m_shelfDir.string() + " && unzip -o '" + shellQuote(base) + "' -d '"
+            + shellQuote(destDir) + "' 2>/dev/null";
+    } else if (ext == ".tar.gz" || ext == ".tgz") {
+      cmd = "cd " + m_shelfDir.string() + " && tar xzf '" + shellQuote(base) + "' -C '"
+            + shellQuote(destDir) + "' 2>/dev/null";
+    } else if (ext == ".tar.bz2") {
+      cmd = "cd " + m_shelfDir.string() + " && tar xjf '" + shellQuote(base) + "' -C '"
+            + shellQuote(destDir) + "' 2>/dev/null";
+    } else if (ext == ".tar") {
+      cmd = "cd " + m_shelfDir.string() + " && tar xf '" + shellQuote(base) + "' -C '"
+            + shellQuote(destDir) + "' 2>/dev/null";
+    } else {
+      // .gz / .bz2 / .xz single-file streams: decompress alongside.
+      cmd = "cd " + m_shelfDir.string() + " && ( case '" + base + "' in *.gz) gzip -d -k '"
+            + base + "' ;; *.bz2) bzip2 -d -k '" + base + "' ;; *.xz) xz -d -k '" + base
+            + "' ;; esac ) 2>/dev/null";
+    }
+    if (!cmd.empty()) {
+      std::system(cmd.c_str());
+    }
+  }
+  d.shelfSelectedFiles.clear();
+  d.shelfSelectionSerial++;
+  shelfScan();
+  updateNotchShelf(instance);
+}
+
+void Bar::shelfConvert(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  // Ensure the shelf dir is scanned so staged files are known.
+  shelfScan();
+  std::vector<std::string> bases = d.shelfSelectedFiles.empty()
+                                       ? m_shelfFiles
+                                       : std::vector<std::string>(d.shelfSelectedFiles.begin(),
+                                                                  d.shelfSelectedFiles.end());
+  BarInstance* inst = &instance;
+  wl_surface* surface = instance.surface != nullptr ? instance.surface->wlSurface() : nullptr;
+  if (surface == nullptr || m_notchConvertPopup == nullptr) {
+    return;
+  }
+  setNotchActiveTab(*inst, 4);
+  animateNotchExpand(*inst, true);
+  beginAttachedPopup(surface);
+  inst->notchPinned = true;
+  PanelManager::instance().setActivePopup(m_notchConvertPopup.get());
+
+  const std::vector<std::string> sel = bases;
+  m_notchConvertPopup->setOnActivate([this, inst, surface, sel](const ContextMenuControlEntry& entry) {
+    if (sel.empty()) {
+      m_notchConvertPopup->close();
+      PanelManager::instance().clearActivePopup();
+      endAttachedPopup(surface);
+      inst->notchPinned = false;
+      return;
+    }
+    std::string fmt;
+    switch (entry.id) {
+      case 1: fmt = "png"; break;
+      case 2: fmt = "jpg"; break;
+      case 3: fmt = "webp"; break;
+      case 4: fmt = "pdf"; break;
+      default: return;
+    }
+    for (const auto& base : sel) {
+      std::string inPath = (m_shelfDir / base).string();
+      std::string outPath = (m_shelfDir / (std::filesystem::path(base).stem().string() + "." + fmt)).string();
+      std::string cmd;
+      if (fmt == "pdf") {
+        cmd = "libreoffice --headless --convert-to pdf --outdir '" + m_shelfDir.string()
+              + "' '" + shellQuote(base) + "' 2>/dev/null &";
+      } else {
+        cmd = "magick '" + shellQuote(inPath) + "' '" + shellQuote(outPath) + "' 2>/dev/null &";
+      }
+      std::system(cmd.c_str());
+    }
+    shelfScan();
+    updateNotchShelf(*inst);
+    m_notchConvertPopup->close();
+    PanelManager::instance().clearActivePopup();
+    endAttachedPopup(surface);
+    inst->notchPinned = false;
+  });
+
+  m_notchConvertPopup->setOnDismissed([this, surface, inst] {
+    PanelManager::instance().clearActivePopup();
+    endAttachedPopup(surface);
+    inst->notchPinned = false;
+  });
+
+  const float scale = static_cast<float>(instance.scale);
+  // Anchor below the Convert ▾ pill (x=288, w=112, y=4, h=34 → y=38).
+  m_notchConvertPopup->open(ContextMenuPopupRequest{
+      .entries = {
+          {.id = 1, .label = "Convert to PNG"},
+          {.id = 2, .label = "Convert to JPG"},
+          {.id = 3, .label = "Convert to WebP"},
+          {.id = 4, .label = "Convert to PDF"},
+      },
+      .minMenuWidth = 220.0F * scale,
+      .maxMenuWidth = 360.0F * scale,
+      .maxVisible = 4,
+      .anchor = PopupAnchorRect{.x = static_cast<std::int32_t>(288.0F),
+                                .y = static_cast<std::int32_t>(38.0F),
+                                .width = static_cast<std::int32_t>(112.0F),
+                                .height = 0},
+      .parent = PopupSurfaceParent{
+          .attach = m_platform->layerShell().popupAttach(instance.surface->layerSurface()),
+          .output = instance.output,
+      },
+      .pointerParentSurface = surface,
+  });
+  if (!m_notchConvertPopup->isOpen()) {
+    PanelManager::instance().clearActivePopup();
+    endAttachedPopup(surface);
+    inst->notchPinned = false;
+  }
+}
+
+void Bar::shelfCapture(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  (void)d;
+  wl_surface* surface = instance.surface != nullptr ? instance.surface->wlSurface() : nullptr;
+  if (surface == nullptr) {
+    return;
+  }
+  setNotchActiveTab(instance, 4);
+  animateNotchExpand(instance, false);
+  std::string ts = std::to_string(std::time(nullptr));
+  std::string out = (m_shelfDir / ("Screenshot_" + ts + ".png")).string();
+  std::string cmd = "grim -g \"$(slurp)\" '" + shellQuote(out) + "' 2>/dev/null";
+  std::system(cmd.c_str());
+  // Re-expand the notch briefly after the capture.
+  DeferredCall::callLater([this, &instance] {
+    animateNotchExpand(instance, true);
+    updateNotchShelf(instance);
+  });
+}
+
+void Bar::shelfClear(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator(m_shelfDir)) {
+    if (entry.is_regular_file()) {
+      std::filesystem::remove(entry.path(), ec);
+    }
+  }
+  d.shelfSelectedFiles.clear();
+  d.shelfSelectionSerial++;
+  shelfScan();
+  updateNotchShelf(instance);
+}
+
+void Bar::updateNotchShelf(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  if (d.shelfGrid == nullptr) {
+    return;
+  }
+
+  const std::uint64_t serial = m_shelfSerial;
+  if (serial == d.shelfLastSerial && d.shelfScrollIndex == d.shelfLastScrollIndex
+      && d.shelfSelectionSerial == d.shelfLastSelectionSerial && !d.shelfCards.empty()) {
+    return;
+  }
+  d.shelfLastSerial = serial;
+  d.shelfLastScrollIndex = d.shelfScrollIndex;
+  d.shelfLastSelectionSerial = d.shelfSelectionSerial;
+
+  // Remove previously added shelf cards.
+  for (auto* card : d.shelfCards) {
+    d.shelfGrid->removeChild(card);
+  }
+  d.shelfCards.clear();
+
+  // Remove any stale empty-state label when files are present.
+  if (!m_shelfFiles.empty() && d.shelfEmptyLabel != nullptr) {
+    d.tabs[4]->removeChild(d.shelfEmptyLabel);
+    d.shelfEmptyLabel = nullptr;
+  }
+
+  // Clamp scroll index (show up to 7 cards at a time).
+  if (d.shelfScrollIndex < 0) d.shelfScrollIndex = 0;
+  const int maxScroll = std::max(0, static_cast<int>(m_shelfFiles.size()) - 7);
+  if (d.shelfScrollIndex > maxScroll) d.shelfScrollIndex = maxScroll;
+
+  // Show empty state.
+  if (m_shelfFiles.empty()) {
+    if (d.shelfEmptyLabel == nullptr) {
+      auto emptyLabel = ui::label({.text = "Drop or add files to Shelf", .fontSize = 13.0F,
+                                   .color = ColorSpec{.fixed = kNotchTextMuted}});
+      emptyLabel->setPosition((kNotchContentW - 32.0F) * 0.5F - 80.0F,
+                              (kNotchContentH - 50.0F) * 0.5F - 6.5F);
+      d.shelfEmptyLabel = static_cast<Label*>(d.tabs[4]->addChild(std::move(emptyLabel)));
+    }
+    return;
+  }
+
+  Renderer& renderer = instance.surface->renderTarget().renderer();
+  const float cardW = 122.0F;
+  const float cardH = 148.0F;
+  const float cardStep = 134.0F;
+  const float previewX = 16.0F;
+  const float previewY = 12.0F;
+  const float previewW = 90.0F;
+  const float previewH = 84.0F;
+  const float badgeX = 76.0F;
+  const float badgeY = 68.0F;
+
+  int visibleRow = 0;
+  for (std::size_t i = static_cast<size_t>(d.shelfScrollIndex);
+       i < m_shelfFiles.size() && visibleRow < 7; ++i, ++visibleRow) {
+    const std::string& fname = m_shelfFiles[i];
+    const std::filesystem::path fpath = m_shelfDir / fname;
+
+    const bool selected = d.shelfSelectedFiles.count(fname) > 0;
+    auto card = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
+                         .border = selected ? ColorSpec{.fixed = kNotchAccent}
+                                            : ColorSpec{.fixed = kNotchHairline},
+                         .borderWidth = selected ? 2.0F : 1.0F,
+                         .radius = 14.0F, .width = cardW, .height = cardH});
+    card->setPosition(static_cast<float>(visibleRow) * cardStep, 0.0F);
+    auto* cardPtr = static_cast<Box*>(d.shelfGrid->addChild(std::move(card)));
+    d.shelfCards.push_back(cardPtr);
+
+    // Selection checkmark badge (top-right corner) when the card is selected.
+    if (selected) {
+      auto checkPill = ui::box({.fill = ColorSpec{.fixed = kNotchPill},
+                                .radius = 9.0F, .width = 18.0F, .height = 18.0F});
+      checkPill->setPosition(cardW - 24.0F, 6.0F);
+      cardPtr->addChild(std::move(checkPill));
+      auto checkGlyph = ui::glyph({.glyph = "check", .glyphSize = 12.0F,
+                                   .color = ColorSpec{.fixed = kNotchText}});
+      checkGlyph->setPosition(cardW - 24.0F + (18.0F - 12.0F) * 0.5F,
+                              6.0F + (18.0F - 12.0F) * 0.5F);
+      cardPtr->addChild(std::move(checkGlyph));
+    }
+
+    // Hover pill (#222225) behind the card content.
+    auto hover = ui::box({.fill = ColorSpec{.fixed = kNotchPill}, .radius = 14.0F,
+                          .width = cardW, .height = cardH, .visible = false});
+    hover->setPosition(0.0F, 0.0F);
+    auto* hoverPtr = static_cast<Box*>(cardPtr->addChild(std::move(hover)));
+
+    // Preview area: image thumbnail, or a document/archive glyph inside a #1C1C1F rounded card.
+    std::string ext = fpath.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
+    const bool isImage = (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif");
+    if (isImage) {
+      auto thumb = ui::image({.fit = ImageFit::Cover, .radius = 8.0F,
+                              .width = previewW, .height = previewH});
+      thumb->setPosition(previewX, previewY);
+      auto* thumbImage = static_cast<Image*>(cardPtr->addChild(std::move(thumb)));
+      thumbImage->setSourceFileAsync(renderer, *m_asyncTextures, fpath.string(), 90);
+    } else {
+      auto previewCard = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x1C1C1F)},
+                                  .radius = 8.0F, .width = previewW, .height = previewH});
+      previewCard->setPosition(previewX, previewY);
+      cardPtr->addChild(std::move(previewCard));
+      const std::string docGlyph = (ext == ".zip" || ext == ".tar" || ext == ".gz" || ext == ".bz2" || ext == ".xz")
+                                       ? "archive"
+                                       : "file-text";
+      auto glyph = ui::glyph({.glyph = docGlyph, .glyphSize = 44.0F,
+                              .color = ColorSpec{.fixed = kNotchText}});
+      glyph->setPosition(previewX + (previewW - 44.0F) * 0.5F,
+                         previewY + (previewH - 44.0F) * 0.5F);
+      cardPtr->addChild(std::move(glyph));
+    }
+
+    // Quick-Look (search) badge: 22x22 circular #222225 at bottom-right of the preview.
+    auto badge = ui::box({.fill = ColorSpec{.fixed = kNotchPill}, .radius = 11.0F,
+                          .width = 22.0F, .height = 22.0F});
+    badge->setPosition(badgeX, badgeY);
+    cardPtr->addChild(std::move(badge));
+    auto badgeIcon = ui::glyph({.glyph = "search", .glyphSize = 13.0F,
+                                .color = ColorSpec{.fixed = kNotchText}});
+    badgeIcon->setPosition(badgeX + (22.0F - 13.0F) * 0.5F,
+                           badgeY + (22.0F - 13.0F) * 0.5F);
+    cardPtr->addChild(std::move(badgeIcon));
+
+    // Filename.
+    auto nameLabel = ui::label({.text = fname, .fontSize = 12.0F,
+                                .fontWeight = FontWeight::Bold,
+                                .color = ColorSpec{.fixed = kNotchText},
+                                .maxWidth = 102.0F, .maxLines = 1, .textAlign = TextAlign::Center,
+                                .ellipsize = TextEllipsize::End});
+    nameLabel->setPosition(10.0F, 104.0F);
+    cardPtr->addChild(std::move(nameLabel));
+
+    // File size.
+    auto sizeLabel = ui::label({.text = formatFileSize(fpath), .fontSize = 11.0F,
+                                .color = ColorSpec{.fixed = kNotchTextMuted},
+                                .width = 102.0F, .textAlign = TextAlign::Center});
+    sizeLabel->setPosition(10.0F, 122.0F);
+    cardPtr->addChild(std::move(sizeLabel));
+
+    // Click area: single-click toggles selection, double-click opens the file,
+    // right-click opens the shelf context menu.
+    auto area = ui::inputArea({.acceptedButtons = InputArea::buttonMask({BTN_LEFT, BTN_RIGHT}),
+                               .x = 0.0F,
+                               .y = 0.0F,
+                               .width = cardW,
+                               .height = cardH,
+                               .onEnter = [hoverPtr](const InputArea::PointerData&) {
+                                 hoverPtr->setVisible(true);
+                               },
+                               .onLeave = [hoverPtr]() { hoverPtr->setVisible(false); },
+                               .onClick = [this, &instance, &d, surface = instance.surface->wlSurface(),
+                                           fname, fpathStr = fpath.string()]
+                                           (const InputArea::PointerData& data) {
+                                 if (data.button == BTN_RIGHT) {
+                                   openShelfContextMenu(surface, fpathStr);
+                                   return;
+                                 }
+                                 const auto now = std::chrono::steady_clock::now();
+                                 const bool isDouble = d.shelfPendingClickTime.has_value()
+                                     && d.shelfPendingClickFile == fpathStr
+                                     && std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            now - *d.shelfPendingClickTime).count() < 250;
+                                 if (isDouble) {
+                                   // Double-click: ensure selected, then open.
+                                   d.shelfSelectedFiles.insert(fname);
+                                   d.shelfSelectionSerial++;
+                                   d.shelfPendingClickTime.reset();
+                                   d.shelfDoubleClickTimer.stop();
+                                   updateNotchShelf(instance);
+                                   std::string cmd = "xdg-open '" + shellQuote(fpathStr) + "' &";
+                                   std::system(cmd.c_str());
+                                   return;
+                                 }
+                                 // Single-click: toggle selection.
+                                 if (d.shelfSelectedFiles.count(fname) > 0) {
+                                   d.shelfSelectedFiles.erase(fname);
+                                 } else {
+                                   d.shelfSelectedFiles.insert(fname);
+                                 }
+                                 d.shelfSelectionSerial++;
+                                 d.shelfPendingClickFile = fpathStr;
+                                 d.shelfPendingClickTime = now;
+                                 d.shelfDoubleClickTimer.stop();
+                                 d.shelfDoubleClickTimer.start(
+                                     std::chrono::milliseconds(250),
+                                     [inst = &instance, pendingFile = fpathStr] {
+                                       auto& d2 = inst->notchDashboard;
+                                       if (d2.shelfPendingClickTime
+                                           && d2.shelfPendingClickFile == pendingFile) {
+                                         d2.shelfPendingClickTime.reset();
+                                       }
+                                     });
+                                 updateNotchShelf(instance);
+                               }});
+    cardPtr->addChild(std::move(area));
+  }
+}
+
+void Bar::openShelfContextMenu(wl_surface* surface, const std::string& fpath) {
+  BarInstance* instance = nullptr;
+  for (auto& inst : m_instances) {
+    if (inst != nullptr && inst->isNotchMode && inst->surface != nullptr) {
+      instance = inst.get();
+      break;
+    }
+  }
+  if (instance == nullptr || m_notchSinkPopup == nullptr || surface == nullptr) {
+    return;
+  }
+
+  float ax = 0.0F;
+  float ay = 0.0F;
+  // Anchor at the card that triggered the menu; find it by the hovered shelf input area.
+  if (auto* hovered = instance->inputDispatcher.hoveredArea(); hovered != nullptr) {
+    Node::absolutePosition(hovered, ax, ay);
+  }
+
+  beginAttachedPopup(surface);
+  instance->notchPinned = true;
+  PanelManager::instance().setActivePopup(m_notchSinkPopup.get());
+
+  const std::string pathCopy = fpath;
+  m_notchSinkPopup->setOnActivate([this, surface, pathCopy](const ContextMenuControlEntry& entry) {
+    if (entry.id == 1) { // Open
+      std::string cmd = "xdg-open '" + shellQuote(pathCopy) + "' &";
+      std::system(cmd.c_str());
+    } else if (entry.id == 2) { // Copy file (path to clipboard)
+      std::string cmd = "printf '%s' '" + shellQuote(pathCopy) + "' | wl-copy 2>/dev/null &";
+      std::system(cmd.c_str());
+    } else if (entry.id == 3) { // Remove from Shelf (files or folders, recursive)
+      std::error_code ec;
+      std::filesystem::remove_all(pathCopy, ec);
+      shelfScan();
+    }
+    m_notchSinkPopup->close();
+    PanelManager::instance().clearActivePopup();
+    endAttachedPopup(surface);
+    if (auto* inst = instanceForSurface(surface); inst != nullptr) {
+      inst->notchPinned = false;
+      updateNotchShelf(*inst);
+    }
+  });
+
+  m_notchSinkPopup->setOnDismissed([this, surface] {
+    PanelManager::instance().clearActivePopup();
+    endAttachedPopup(surface);
+    if (auto* inst = instanceForSurface(surface); inst != nullptr) {
+      inst->notchPinned = false;
+      updateNotchShelf(*inst);
+    }
+  });
+
+  const float scale = static_cast<float>(instance->scale);
+  m_notchSinkPopup->open(ContextMenuPopupRequest{
+      .entries = {
+          {.id = 1, .label = "Open"},
+          {.id = 2, .label = "Copy file"},
+          {.id = 3, .label = "Remove from Shelf"},
+      },
+      .minMenuWidth = 220.0F * scale,
+      .maxMenuWidth = 360.0F * scale,
+      .maxVisible = 3,
+      .anchor = PopupAnchorRect{.x = static_cast<int>(ax), .y = static_cast<int>(ay), .width = 0, .height = 0},
+      .parent = PopupSurfaceParent{
+          .attach = m_platform->layerShell().popupAttach(instance->surface->layerSurface()), .output = instance->output
+      },
+      .pointerParentSurface = surface,
+  });
+  if (!m_notchSinkPopup->isOpen()) {
+    PanelManager::instance().clearActivePopup();
+    endAttachedPopup(surface);
+    if (auto* inst = instanceForSurface(surface); inst != nullptr) {
+      inst->notchPinned = false;
+    }
+  }
+}
+
+void Bar::buildNotchTabNotes(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  Node* t = d.tabs[5];
+
+  // Notes JSON path.
+  std::filesystem::path notesJsonPath = m_shelfDir.parent_path() / "notes.json";
+
+  // ---- Top quick-note input bar (#141416 pill, radius 12) ----
+  d.notesInputPill = static_cast<Node*>(t->addChild(ui::box({.fill = ColorSpec{.fixed = kNotchCard},
+                                                              .border = ColorSpec{.fixed = kNotchHairline},
+                                                              .borderWidth = 1.0F,
+                                                              .radius = 12.0F,
+                                                              .width = 952.0F, .height = 40.0F})));
+  d.notesInputPill->setPosition(16.0F, 6.0F);
+
+  auto input = ui::input({.placeholder = "Jot something down and press Enter...", .fontSize = 14.0F,
+                          .controlHeight = 36.0F, .width = 920.0F});
+  input->setPosition(16.0F + 16.0F, 6.0F + 2.0F);
+  input->setSubmitOnEnter(true);
+  input->setFrameVisible(false);
+  input->setOnSubmit([this, &d, notesJsonPath = std::string(notesJsonPath)](const std::string& text) {
+    // Trim whitespace.
+    std::string trimmed = text;
+    while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\t' || trimmed.back() == '\n'
+                                || trimmed.back() == '\r')) {
+      trimmed.pop_back();
+    }
+    while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) {
+      trimmed.erase(trimmed.begin());
+    }
+    if (trimmed.empty()) {
+      return;
+    }
+
+    // Create timestamp.
+    auto now = std::chrono::system_clock::now();
+    auto timeT = std::chrono::system_clock::to_time_t(now);
+    std::tm tm = {};
+    localtime_r(&timeT, &tm);
+    char tsBuf[64];
+    std::strftime(tsBuf, sizeof(tsBuf), "%d %b · %I:%M %p", &tm);
+    std::string timestamp = tsBuf;
+
+    // Load existing notes from notes.json.
+    std::vector<std::pair<std::string, std::string>> notes;
+    {
+      std::ifstream ifs(notesJsonPath);
+      if (ifs) {
+        std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        std::size_t pos = 0;
+        while ((pos = content.find("\"text\"", pos)) != std::string::npos) {
+          std::size_t colon = content.find(':', pos);
+          std::size_t q1 = content.find('"', colon + 1);
+          std::size_t q2 = content.find('"', q1 + 1);
+          if (q1 != std::string::npos && q2 != std::string::npos) {
+            std::string noteText = content.substr(q1 + 1, q2 - q1 - 1);
+            std::size_t tsPos = content.find("\"timestamp\"", q2);
+            if (tsPos != std::string::npos) {
+              std::size_t tcolon = content.find(':', tsPos);
+              std::size_t tq1 = content.find('"', tcolon + 1);
+              std::size_t tq2 = content.find('"', tq1 + 1);
+              if (tq1 != std::string::npos && tq2 != std::string::npos) {
+                std::string noteTs = content.substr(tq1 + 1, tq2 - tq1 - 1);
+                notes.emplace_back(std::move(noteText), std::move(noteTs));
+              }
+            }
+          }
+          pos = q2 + 1;
+        }
+      }
+    }
+
+    // Prepend new note.
+    notes.insert(notes.begin(), {trimmed, timestamp});
+
+    // Save back to notes.json.
+    std::ofstream ofs(notesJsonPath);
+    if (ofs) {
+      ofs << "[\n";
+      for (std::size_t i = 0; i < notes.size(); ++i) {
+        ofs << "  {\"text\": \"" << notes[i].first << "\", \"timestamp\": \"" << notes[i].second << "\"}";
+        if (i + 1 < notes.size()) {
+          ofs << ",";
+        }
+        ofs << "\n";
+      }
+      ofs << "]\n";
+    }
+
+    // Clear input.
+    d.notesQuickInput->setValue("");
+
+    // Force re-render.
+    d.notesSnapshotHash = "0";
+  });
+  d.notesQuickInput = static_cast<Input*>(t->addChild(std::move(input)));
+
+  // ---- Notes list container (scrollable, y=54..204) ----
+  d.notesListContainer = static_cast<Node*>(t->addChild(ui::node({.x = 16.0F, .y = 54.0F,
+                                                                   .width = kNotchContentW - 32.0F,
+                                                                   .height = kNotchContentH - 58.0F,
+                                                                   .clipChildren = true})));
+}
+
+// ===========================================================================
+// Tab 6 — Calendar
+// ===========================================================================
+void Bar::buildNotchTabCalendar(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  Node* t = d.tabs[6];
+  auto now = std::chrono::system_clock::now();
+  std::time_t nowTime = std::chrono::system_clock::to_time_t(now);
+  std::tm tm = *std::localtime(&nowTime);
+  d.calYear = tm.tm_year + 1900;
+  d.calMonth = tm.tm_mon + 1;
+  d.calSelectedDay = tm.tm_mday;
+
+  // Helper: days in month.
+  auto daysInMonth = [](int year, int month) -> int {
+    static constexpr int days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month == 2 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) return 29;
+    return days[month - 1];
+  };
+
+  // Left card: monthly calendar grid.
+  auto leftCard = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
+                           .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
+                           .radius = 14.0F, .width = 340.0F, .height = 192.0F});
+  leftCard->setPosition(16.0F, 6.0F);
+  t->addChild(std::move(leftCard));
+
+  // Month navigation row: <  Month YYYY  >
+  {
+    auto btn = this->makeHoverButton(instance, "chevron-left", nullptr,
+                                     [this, &d]() {
+                                       if (--d.calMonth < 1) {
+                                         d.calMonth = 12;
+                                         --d.calYear;
+                                       }
+                                     },
+                                     26.0F, 22.0F);
+    d.calPrevBtn = btn.get();
+    d.calPrevBtn->setPosition(24.0F, 10.0F);
+    t->addChild(std::move(btn));
+  }
+
+  d.calMonthLabel = static_cast<Label*>(t->addChild(ui::label({.text = "", .fontSize = 13.0F,
+                                                               .color = ColorSpec{.fixed = kNotchText}})));
+  d.calMonthLabel->setPosition(54.0F, 15.0F);
+
+  {
+    auto btn = this->makeHoverButton(instance, "chevron-right", nullptr,
+                                     [this, &d]() {
+                                       if (++d.calMonth > 12) {
+                                         d.calMonth = 1;
+                                         ++d.calYear;
+                                       }
+                                     },
+                                     26.0F, 22.0F);
+    d.calNextBtn = btn.get();
+    d.calNextBtn->setPosition(308.0F, 10.0F);
+    t->addChild(std::move(btn));
+  }
+
+  // Day header row Sun..Sat, centered across 340px card: colWidth=44, startX=32 (16px padding each side).
+  static constexpr const char* kDays[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+  const float calColW = 44.0F;
+  const float calDayX0 = 32.0F; // card x=16 + 16px left padding
+  for (int di = 0; di < 7; ++di) {
+    auto dayLbl = ui::label({.text = kDays[di], .fontSize = 11.0F,
+                             .color = ColorSpec{.fixed = kNotchTextMuted}});
+    dayLbl->measure(instance.surface->renderTarget().renderer());
+    dayLbl->setPosition(calDayX0 + static_cast<float>(di) * calColW + (calColW - dayLbl->width()) * 0.5F,
+                        44.0F);
+    t->addChild(std::move(dayLbl));
+  }
+
+  // Date grid: compute starting weekday (0=Sun..6=Sat) and days in month.
+  const int dim = daysInMonth(d.calYear, d.calMonth);
+  std::tm firstDay = {};
+  firstDay.tm_year = d.calYear - 1900;
+  firstDay.tm_mon = d.calMonth - 1;
+  firstDay.tm_mday = 1;
+  std::mktime(&firstDay);
+  const int startCol = firstDay.tm_wday; // 0=Sun..6=Sat, matches kDays order
+  const float cellW = calColW;
+  const float cellH = 22.0F;
+  const float gridY0 = 66.0F;
+
+  // Today pill geometry (26x20, radius 6), centered on today's cell.
+  const float todayPillW = 26.0F;
+  const float todayPillH = 20.0F;
+
+  // Clear any previous day cells.
+  for (auto* card : d.calDayCells) {
+    t->removeChild(card);
+  }
+  d.calDayCells.clear();
+
+  const int todayYear = tm.tm_year + 1900;
+  const int todayMonth = tm.tm_mon + 1;
+  const int todayDay = tm.tm_mday;
+
+  for (int day = 1; day <= dim; ++day) {
+    const int row = (startCol + day - 1) / 7;
+    const int col = (startCol + day - 1) % 7;
+    const float x = calDayX0 + static_cast<float>(col) * cellW;
+    const float y = gridY0 + static_cast<float>(row) * cellH;
+
+    bool isSelected = (d.calSelectedDay == day);
+    bool isToday = (d.calYear == todayYear && d.calMonth == todayMonth && day == todayDay);
+
+    // Compute exact cell center so the today pill and day number align perfectly.
+    const float cellCenterX = x + cellW * 0.5F;
+    const float cellCenterY = y + cellH * 0.5F;
+
+    // Background pill: today = white, selected non-today = #222225.
+    if (isSelected || isToday) {
+      ColorSpec pillFill = isToday ? ColorSpec{.fixed = rgbHex(0xFFFFFF)} : ColorSpec{.fixed = rgbHex(0x222225)};
+      if (isToday) {
+        // Compact today pill centered exactly behind the day number.
+        auto pill = ui::box({.fill = pillFill, .radius = 6.0F,
+                             .width = todayPillW, .height = todayPillH});
+        pill->setPosition(cellCenterX - todayPillW * 0.5F,
+                          cellCenterY - todayPillH * 0.5F);
+        t->addChild(std::move(pill));
+      } else {
+        auto pill = ui::box({.fill = pillFill, .radius = 6.0F,
+                             .width = cellW - 4.0F, .height = cellH - 4.0F});
+        pill->setPosition(x + 2.0F, y + 2.0F);
+        t->addChild(std::move(pill));
+      }
+    }
+
+    auto dayNum = ui::label({.text = std::to_string(day), .fontSize = 12.0F,
+                             .fontWeight = FontWeight::Bold,
+                             .color = ColorSpec{.fixed = isToday ? rgbHex(0x000000)
+                                                                   : (isSelected ? kNotchText : kNotchTextMuted)}});
+    dayNum->measure(instance.surface->renderTarget().renderer());
+    dayNum->setPosition(cellCenterX - dayNum->width() * 0.5F,
+                        cellCenterY - dayNum->height() * 0.5F);
+    t->addChild(std::move(dayNum));
+
+    auto area = ui::inputArea({.x = x, .y = y, .width = cellW, .height = cellH,
+                               .onClick = [this, &d, day](const InputArea::PointerData&) {
+                                 d.calSelectedDay = day;
+                                 d.calRemindersSnapshotHash = "0";
+                               }});
+    t->addChild(std::move(area));
+  }
+
+  d.calGrid = static_cast<Node*>(t->addChild(ui::node({.x = 16.0F, .y = 6.0F,
+                                                       .width = 340.0F, .height = 192.0F})));
+
+  // Right card: selected date + reminders.
+  auto rightCard = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
+                            .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
+                            .radius = 14.0F, .width = 600.0F, .height = 192.0F});
+  rightCard->setPosition(368.0F, 6.0F);
+  t->addChild(std::move(rightCard));
+
+  d.calSelectedDateLabel = static_cast<Label*>(t->addChild(ui::label({.text = "", .fontSize = 13.0F,
+                                                                       .fontWeight = FontWeight::Bold,
+                                                                       .color = ColorSpec{.fixed = kNotchText}})));
+  d.calSelectedDateLabel->setPosition(384.0F, 14.0F);
+
+  // Reminder input bar.
+  d.calReminderInputPill = static_cast<Node*>(t->addChild(ui::box({.fill = ColorSpec{.fixed = kNotchCard},
+                                                                    .border = ColorSpec{.fixed = kNotchHairline},
+                                                                    .borderWidth = 1.0F,
+                                                                    .radius = 10.0F,
+                                                                    .width = 568.0F, .height = 36.0F})));
+  d.calReminderInputPill->setPosition(384.0F, 48.0F);
+
+  auto reminderInput = ui::input({.placeholder = "Add a reminder for this date and press Enter...",
+                                  .fontSize = 13.0F, .controlHeight = 32.0F, .width = 536.0F});
+  reminderInput->setPosition(384.0F + 16.0F, 48.0F + 2.0F);
+  reminderInput->setSubmitOnEnter(true);
+  reminderInput->setFrameVisible(false);
+  reminderInput->setOnSubmit([this, &d](const std::string& text) {
+    std::string trimmed = text;
+    while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\t' ||
+                                trimmed.back() == '\n' || trimmed.back() == '\r')) {
+      trimmed.pop_back();
+    }
+    while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) {
+      trimmed.erase(trimmed.begin());
+    }
+    if (trimmed.empty()) return;
+
+    auto key = std::format("{:04d}-{:02d}-{:02d}", d.calYear, d.calMonth, d.calSelectedDay);
+    std::filesystem::path remindersPath = m_shelfDir.parent_path() / "calendar_reminders.json";
+
+    // Load existing reminders.
+    std::map<std::string, std::vector<std::string>> allReminders;
+    {
+      std::ifstream ifs(remindersPath);
+      if (ifs) {
+        std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        std::size_t pos = 0;
+        while ((pos = content.find("\"date\"", pos)) != std::string::npos) {
+          std::size_t colon = content.find(':', pos);
+          std::size_t q1 = content.find('"', colon + 1);
+          std::size_t q2 = content.find('"', q1 + 1);
+          if (q1 != std::string::npos && q2 != std::string::npos) {
+            std::string dateKey = content.substr(q1 + 1, q2 - q1 - 1);
+            std::size_t itemsPos = content.find("\"items\"", q2);
+            if (itemsPos != std::string::npos) {
+              std::size_t bracket = content.find('[', itemsPos);
+              std::size_t endBracket = content.find(']', bracket);
+              if (bracket != std::string::npos && endBracket != std::string::npos) {
+                std::string itemsContent = content.substr(bracket + 1, endBracket - bracket - 1);
+                std::size_t itemPos = 0;
+                while ((itemPos = itemsContent.find("\"text\"", itemPos)) != std::string::npos) {
+                  std::size_t ic = itemsContent.find(':', itemPos);
+                  std::size_t iq1 = itemsContent.find('"', ic + 1);
+                  std::size_t iq2 = itemsContent.find('"', iq1 + 1);
+                  if (iq1 != std::string::npos && iq2 != std::string::npos) {
+                    allReminders[dateKey].emplace_back(
+                        itemsContent.substr(iq1 + 1, iq2 - iq1 - 1));
+                  }
+                  itemPos = iq2 + 1;
+                }
+              }
+            }
+          }
+          pos = q2 + 1;
+        }
+      }
+    }
+
+    // Add new reminder.
+    allReminders[key].push_back(trimmed);
+
+    // Save back.
+    std::ofstream ofs(remindersPath);
+    if (ofs) {
+      ofs << "{\n";
+      std::size_t entryIdx = 0;
+      for (const auto& [dateKey, items] : allReminders) {
+        ofs << "  \"" << dateKey << "\": [";
+        for (std::size_t i = 0; i < items.size(); ++i) {
+          ofs << "\"" << items[i] << "\"";
+          if (i + 1 < items.size()) ofs << ", ";
+        }
+        ofs << "]";
+        if (entryIdx + 1 < allReminders.size()) ofs << ",";
+        ofs << "\n";
+        ++entryIdx;
+      }
+      ofs << "}\n";
+    }
+
+    d.calReminderInput->setValue("");
+    d.calRemindersSnapshotHash = "0";
+  });
+  // Focus + commit on click so typing reminders works.
+  auto* reminderInputArea = reminderInput->inputArea();
+  reminderInputArea->setOnClick([this, &instance, reminderInputArea](const InputArea::PointerData&) {
+    instance.surface->setKeyboardInteractivity(LayerShellKeyboard::OnDemand);
+    instance.inputDispatcher.setFocus(reminderInputArea);
+  });
+  d.calReminderInput = static_cast<Input*>(t->addChild(std::move(reminderInput)));
+  d.calReminderList = static_cast<Node*>(t->addChild(ui::node({.x = 384.0F, .y = 92.0F,
+                                                                .width = 568.0F, .height = 96.0F,
+                                                                .clipChildren = true})));
+}
+
+// ===========================================================================
+// Tab 7 — Search / App Launcher
+// ===========================================================================
+void Bar::buildNotchTabSearch(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  Node* t = d.tabs[7];
+
+  // Search bar.
+  auto searchBar = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
+                            .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
+                            .radius = 10.0F, .width = 952.0F, .height = 36.0F});
+  searchBar->setPosition(16.0F, 4.0F);
+  t->addChild(std::move(searchBar));
+
+  auto searchGlyph = ui::glyph({.glyph = "search", .glyphSize = 16.0F,
+                                .color = ColorSpec{.fixed = kNotchTextMuted}});
+  searchGlyph->setPosition(32.0F, 4.0F + (36.0F - 16.0F) * 0.5F);
+  t->addChild(std::move(searchGlyph));
+
+  auto input = ui::input({.placeholder = "Search applications...", .fontSize = 13.0F,
+                          .controlHeight = 32.0F, .width = 900.0F});
+  input->setPosition(56.0F, 4.0F + 2.0F);
+  input->setFrameVisible(false);
+  d.searchInput = static_cast<Input*>(t->addChild(std::move(input)));
+
+  // App results list (up to 3 cards).
+  d.searchResultsList = static_cast<Node*>(t->addChild(ui::node({.x = 16.0F, .y = 46.0F,
+                                                                  .width = kNotchContentW - 32.0F,
+                                                                  .height = kNotchContentH - 52.0F,
+                                                                  .clipChildren = true})));
+
+  // Scan /usr/share/applications for .desktop files.
+  std::vector<std::pair<std::string, std::string>> apps; // name, exec
+  const std::string appDir = "/usr/share/applications";
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator(appDir, ec)) {
+    if (ec || !entry.is_regular_file()) continue;
+    std::string path = entry.path().string();
+    if (path.size() < 9 || path.substr(path.size() - 8) != ".desktop") continue;
+    std::ifstream ifs(path);
+    std::string name, exec;
+    std::string ln;
+    while (std::getline(ifs, ln)) {
+      if (ln.rfind("Name=", 0) == 0) name = ln.substr(5);
+      else if (ln.rfind("Exec=", 0) == 0) {
+        exec = ln.substr(5);
+        // Strip field codes %f, %u, etc.
+        auto pct = exec.find('%');
+        if (pct != std::string::npos) exec = exec.substr(0, pct);
+      }
+    }
+    if (!name.empty() && !exec.empty()) {
+      apps.emplace_back(std::move(name), std::move(exec));
+      if (apps.size() >= 3) break;
+    }
+  }
+
+  const float cardY0 = 46.0F;
+  const float cardH = 44.0F;
+  const float cardStep = 48.0F;
+  for (std::size_t i = 0; i < apps.size(); ++i) {
+    const auto& [name, exec] = apps[i];
+    auto card = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
+                         .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
+                         .radius = 8.0F, .width = 952.0F, .height = cardH});
+    card->setPosition(16.0F, cardY0 + static_cast<float>(i) * cardStep);
+    auto* cardPtr = static_cast<Box*>(t->addChild(std::move(card)));
+    d.searchAppCards.push_back(cardPtr);
+
+    auto appIcon = ui::glyph({.glyph = "apps", .glyphSize = 20.0F,
+                              .color = ColorSpec{.fixed = kNotchText}});
+    appIcon->setPosition(32.0F, cardY0 + static_cast<float>(i) * cardStep + (cardH - 20.0F) * 0.5F);
+    t->addChild(std::move(appIcon));
+
+    auto appNameLbl = ui::label({.text = name, .fontSize = 14.0F,
+                                 .fontWeight = FontWeight::Bold, .color = ColorSpec{.fixed = kNotchText}});
+    appNameLbl->setPosition(64.0F, cardY0 + static_cast<float>(i) * cardStep + 6.0F);
+    t->addChild(std::move(appNameLbl));
+
+    auto appExecLbl = ui::label({.text = exec, .fontSize = 11.0F,
+                                 .color = ColorSpec{.fixed = kNotchTextMuted}});
+    appExecLbl->setPosition(64.0F, cardY0 + static_cast<float>(i) * cardStep + 24.0F);
+    t->addChild(std::move(appExecLbl));
+
+    auto area = ui::inputArea({.x = 16.0F, .y = cardY0 + static_cast<float>(i) * cardStep,
+                               .width = 952.0F, .height = cardH,
+                               .onClick = [this, exec = std::string(exec)](const InputArea::PointerData&) {
+                                 std::string cmd = exec + " &";
+                                 std::system(cmd.c_str());
+                               }});
+    t->addChild(std::move(area));
+  }
+
+  if (apps.empty()) {
+    auto emptyLbl = ui::label({.text = "No applications found.", .fontSize = 13.0F,
+                               .color = ColorSpec{.fixed = kNotchTextMuted}});
+    emptyLbl->setPosition(16.0F, 60.0F);
+    t->addChild(std::move(emptyLbl));
+  }
+}
+
+// ===========================================================================
+// Tab 8 — Sound & Per-App Audio
+// ===========================================================================
+void Bar::buildNotchTabSound(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  Node* t = d.tabs[8];
+
+  // ---- Top control strip (y = 4, h = 38) — symmetric Output (left) + Input (right) halves ----
+  auto strip = ui::node({.x = 0.0F, .y = 0.0F, .width = kNotchContentW, .height = 38.0F,
+                         .participatesInLayout = false});
+  auto* sp = strip.get();
+
+  // ===== Output half (x = 16 .. 486) =====
+  // Output sink selector pill: x=16, y=4, w=186, h=36, radius 10, #141416 + 1px #2B2B2F border.
+  auto sinkPill = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x141416)},
+                           .border = ColorSpec{.fixed = rgbHex(0x2B2B2F)}, .borderWidth = 1.0F,
+                           .radius = 10.0F, .width = 186.0F, .height = 36.0F});
+  sinkPill->setPosition(16.0F, 4.0F);
+  sp->addChild(std::move(sinkPill));
+
+  d.soundSinkName = static_cast<Label*>(sp->addChild(ui::label({.text = "", .fontSize = 13.0F,
+                                                                  .fontWeight = FontWeight::Bold,
+                                                                  .color = ColorSpec{.fixed = kNotchText},
+                                                                  .maxWidth = 140.0F, .maxLines = 1,
+                                                                  .ellipsize = TextEllipsize::End})));
+  d.soundSinkName->setPosition(24.0F, 11.0F);
+
+  d.soundSinkChevronGlyph = static_cast<Glyph*>(sp->addChild(ui::glyph({.glyph = "chevron-down",
+                                                                         .glyphSize = 14.0F,
+                                                                         .color = ColorSpec{.fixed = kNotchTextMuted}})));
+  d.soundSinkChevronGlyph->setPosition(160.0F, 11.0F);
+
+  auto sinkArea = ui::inputArea({.x = 16.0F, .y = 4.0F, .width = 186.0F, .height = 36.0F,
+                                 .onClick = notchVoidClick([this, &instance, &d]() {
+                                   openNotchSinkDropdown(instance, d.soundSinkChevronGlyph);
+                                 })});
+  sp->addChild(std::move(sinkArea));
+
+  // Output mute toggle button: x=208, y=7, 30x30.
+  auto masterMuteBtn = this->makeHoverButton(instance, "volume", &d.soundMasterMuteGlyph,
+      [this]() {
+        if (m_audio != nullptr) {
+          const auto* sink = m_audio->defaultSink();
+          if (sink != nullptr) {
+            m_audio->setMuted(!sink->muted);
+          }
+        }
+      },
+      30.0F, 20.0F);
+  masterMuteBtn->setPosition(208.0F, 7.0F);
+  sp->addChild(std::move(masterMuteBtn));
+
+  // Output slider: x=244, y=10, w=194.
+  d.soundMasterVolume = static_cast<Slider*>(sp->addChild(ui::slider({
+      .minValue = 0.0F, .maxValue = 1.0F, .step = 0.01F, .value = 0.65F,
+      .trackHeight = Style::sliderTrackHeight, .thumbSize = Style::sliderThumbSize,
+      .controlHeight = Style::controlHeightSm, .width = 194.0F,
+      .onValueChanged = [this](double value) {
+        if (m_audio != nullptr) m_audio->setVolume(static_cast<float>(value));
+      },
+  })));
+  d.soundMasterVolume->setPosition(244.0F, 13.0F);
+
+  d.soundMasterPct = static_cast<Label*>(sp->addChild(ui::label({.text = "65%", .fontSize = 12.0F,
+                                                                   .color = ColorSpec{.fixed = kNotchTextMuted}})));
+  d.soundMasterPct->setPosition(444.0F, 11.0F);
+
+  // ===== Input half (x = 498 .. 968) =====
+  // Input source selector pill: x=498, y=4, w=186, h=36, radius 10, #141416 + 1px #2B2B2F border.
+  auto sourcePill = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x141416)},
+                             .border = ColorSpec{.fixed = rgbHex(0x2B2B2F)}, .borderWidth = 1.0F,
+                             .radius = 10.0F, .width = 186.0F, .height = 36.0F});
+  sourcePill->setPosition(498.0F, 4.0F);
+  sp->addChild(std::move(sourcePill));
+
+  d.soundSourceName = static_cast<Label*>(sp->addChild(ui::label({.text = "", .fontSize = 13.0F,
+                                                                   .fontWeight = FontWeight::Bold,
+                                                                   .color = ColorSpec{.fixed = kNotchText},
+                                                                   .maxWidth = 140.0F, .maxLines = 1,
+                                                                   .ellipsize = TextEllipsize::End})));
+  d.soundSourceName->setPosition(506.0F, 11.0F);
+
+  d.soundSourceChevronGlyph = static_cast<Glyph*>(sp->addChild(ui::glyph({.glyph = "chevron-down",
+                                                                           .glyphSize = 14.0F,
+                                                                           .color = ColorSpec{.fixed = kNotchTextMuted}})));
+  d.soundSourceChevronGlyph->setPosition(642.0F, 11.0F);
+
+  auto sourceArea = ui::inputArea({.x = 498.0F, .y = 4.0F, .width = 186.0F, .height = 36.0F,
+                                   .onClick = notchVoidClick([this, &instance, &d]() {
+                                     openNotchSourceDropdown(instance, d.soundSourceChevronGlyph);
+                                   })});
+  sp->addChild(std::move(sourceArea));
+
+  // Input mute toggle button: x=690, y=7, 30x30.
+  auto micMuteBtn = this->makeHoverButton(instance, "microphone", &d.soundMicMuteGlyph,
+      [this]() {
+        if (m_audio != nullptr) {
+          const auto* source = m_audio->defaultSource();
+          if (source != nullptr) {
+            m_audio->setSourceMuted(source->id, !source->muted);
+          }
+        }
+      },
+      30.0F, 20.0F);
+  micMuteBtn->setPosition(690.0F, 7.0F);
+  sp->addChild(std::move(micMuteBtn));
+
+  // Input slider: x=726, y=10, w=194.
+  d.soundMicVolume = static_cast<Slider*>(sp->addChild(ui::slider({
+      .minValue = 0.0F, .maxValue = 1.0F, .step = 0.01F, .value = 0.65F,
+      .trackHeight = Style::sliderTrackHeight, .thumbSize = Style::sliderThumbSize,
+      .controlHeight = Style::controlHeightSm, .width = 194.0F,
+      .onValueChanged = [this](double value) {
+        if (m_audio != nullptr) m_audio->setMicVolume(static_cast<float>(value));
+      },
+  })));
+  d.soundMicVolume->setPosition(726.0F, 13.0F);
+
+  d.soundMicPct = static_cast<Label*>(sp->addChild(ui::label({.text = "65%", .fontSize = 12.0F,
+                                                              .color = ColorSpec{.fixed = kNotchTextMuted}})));
+  d.soundMicPct->setPosition(926.0F, 11.0F);
+
+  t->addChild(std::move(strip));
+
+  // Empty-state label (hidden when streams exist).
+  d.soundEmptyLabel = static_cast<Label*>(t->addChild(ui::label({.text = "No active audio applications",
+                                                                   .fontSize = 13.0F,
+                                                                   .color = ColorSpec{.fixed = rgbHex(0x8E8E93)}})));
+  d.soundEmptyLabel->setVisible(false);
+
+  // ---- Per-app stream rows container (y=48..204) ----
+  d.soundStreamList = static_cast<Node*>(t->addChild(ui::node({.x = 16.0F, .y = 48.0F,
+                                                               .width = 952.0F, .height = 156.0F,
+                                                                .participatesInLayout = false})));
+  }
+
+
+// ===========================================================================
+// Tab 9 — Bluetooth Devices
+// ===========================================================================
+void Bar::buildNotchTabBluetooth(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  Node* t = d.tabs[9];
+
+  auto card = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
+                       .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
+                       .radius = 14.0F, .width = 952.0F, .height = 192.0F});
+  card->setPosition(16.0F, 6.0F);
+  t->addChild(std::move(card));
+
+  // Header row.
+  auto btTitle = ui::label({.text = "BLUETOOTH", .fontSize = 13.0F,
+                            .fontWeight = FontWeight::Bold, .color = ColorSpec{.fixed = kNotchTextMuted}});
+  btTitle->setPosition(32.0F, 14.0F);
+  t->addChild(std::move(btTitle));
+
+  d.btPowerGlyph = notchIcon(t, 32.0F, 42.0F, 18.0F, "bluetooth", kNotchText);
+  d.btPowerLabel = static_cast<Label*>(t->addChild(ui::label({.text = "Off", .fontSize = 13.0F,
+                                                               .color = ColorSpec{.fixed = kNotchText}})));
+  d.btPowerLabel->setPosition(60.0F, 40.0F);
+
+  {
+    auto pill = makeHoverButton(instance, "bluetooth", nullptr,
+                                [this]() {
+                                  if (m_bluetooth != nullptr) {
+                                    m_bluetooth->setPowered(!m_bluetooth->state().powered);
+                                  }
+                                },
+                                34.0F, 18.0F);
+    d.btPowerPill = pill.get();
+    d.btPowerPill->setPosition(120.0F, 36.0F);
+    t->addChild(std::move(pill));
+  }
+
+  {
+    auto pill = makeHoverButton(instance, "refresh", nullptr,
+                                [this]() {
+                                  if (m_bluetooth != nullptr) m_bluetooth->startDiscovery();
+                                },
+                                34.0F, 18.0F);
+    d.btScanBtn = pill.get();
+    d.btScanBtn->setPosition(162.0F, 36.0F);
+    t->addChild(std::move(pill));
+  }
+
+  {
+    auto pill = makeHoverButton(instance, "settings", nullptr,
+                                []() { kLog.info("bluetooth settings"); },
+                                34.0F, 18.0F);
+    d.btSettingsBtn = pill.get();
+    d.btSettingsBtn->setPosition(204.0F, 36.0F);
+    t->addChild(std::move(pill));
+  }
+
+  d.btDeviceList = static_cast<Node*>(t->addChild(ui::node({.x = 32.0F, .y = 76.0F,
+                                                              .width = 888.0F, .height = 114.0F,
+                                                              .clipChildren = true})));
+}
+
+// ===========================================================================
+// Tab 10 — System Performance
+// ===========================================================================
+void Bar::buildNotchTabSystem(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  Node* t = d.tabs[10];
+
+  const float cardW = 229.0F;
+  const float cardH = 192.0F;
+  const float cardStep = 241.0F;
+  const float cardY = 6.0F;
+
+  static constexpr const char* kMetricTitles[4] = {"CPU", "Memory", "GPU", "Disk & Network"};
+  for (int i = 0; i < 4; ++i) {
+    auto card = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
+                         .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
+                         .radius = 14.0F, .width = cardW, .height = cardH});
+    card->setPosition(16.0F + static_cast<float>(i) * cardStep, cardY);
+    auto* cardPtr = static_cast<Box*>(t->addChild(std::move(card)));
+    d.toolCards[i] = cardPtr;
+
+    auto title = ui::label({.text = kMetricTitles[i], .fontSize = 13.0F,
+                            .fontWeight = FontWeight::Bold, .color = ColorSpec{.fixed = kNotchText}});
+    title->setPosition(16.0F + static_cast<float>(i) * cardStep + 16.0F, cardY + 14.0F);
+    t->addChild(std::move(title));
+  }
+
+  // CPU row.
+  d.sysCpuPct = static_cast<Label*>(t->addChild(ui::label({.text = "0%", .fontSize = 28.0F,
+                                                            .fontWeight = FontWeight::Bold,
+                                                            .color = ColorSpec{.fixed = kNotchText}})));
+  d.sysCpuPct->setPosition(32.0F, cardY + 44.0F);
+  d.sysCpuTemp = static_cast<Label*>(t->addChild(ui::label({.text = "— °C", .fontSize = 12.0F,
+                                                             .color = ColorSpec{.fixed = kNotchTextMuted}})));
+  d.sysCpuTemp->setPosition(32.0F, cardY + 80.0F);
+  d.sysCpuLoad = static_cast<Label*>(t->addChild(ui::label({.text = "load: —", .fontSize = 12.0F,
+                                                             .color = ColorSpec{.fixed = kNotchTextMuted}})));
+  d.sysCpuLoad->setPosition(32.0F, cardY + 98.0F);
+  d.sysCpuBar = static_cast<ProgressBar*>(t->addChild(ui::progressBar({
+      .fill = ColorSpec{.fixed = kNotchText}, .radius = 3.0F, .progress = 0.0F,
+      .width = 197.0F, .height = 6.0F})));
+  d.sysCpuBar->setPosition(32.0F, cardY + 124.0F);
+
+  // Memory row.
+  d.sysMemUsed = static_cast<Label*>(t->addChild(ui::label({.text = "0 GiB", .fontSize = 28.0F,
+                                                              .fontWeight = FontWeight::Bold,
+                                                              .color = ColorSpec{.fixed = kNotchText}})));
+  d.sysMemUsed->setPosition(16.0F + cardStep + 16.0F, cardY + 44.0F);
+  d.sysMemTotal = static_cast<Label*>(t->addChild(ui::label({.text = "/ 0 GiB", .fontSize = 13.0F,
+                                                              .color = ColorSpec{.fixed = kNotchTextMuted}})));
+  d.sysMemTotal->setPosition(16.0F + cardStep + 90.0F, cardY + 48.0F);
+  d.sysMemPct = static_cast<Label*>(t->addChild(ui::label({.text = "0%", .fontSize = 12.0F,
+                                                            .color = ColorSpec{.fixed = kNotchTextMuted}})));
+  d.sysMemPct->setPosition(16.0F + cardStep + 16.0F, cardY + 80.0F);
+  d.sysMemBar = static_cast<ProgressBar*>(t->addChild(ui::progressBar({
+      .fill = ColorSpec{.fixed = kNotchText}, .radius = 3.0F, .progress = 0.0F,
+      .width = 197.0F, .height = 6.0F})));
+  d.sysMemBar->setPosition(16.0F + cardStep + 16.0F, cardY + 124.0F);
+
+  // GPU row.
+  d.sysGpuPct = static_cast<Label*>(t->addChild(ui::label({.text = "0%", .fontSize = 28.0F,
+                                                            .fontWeight = FontWeight::Bold,
+                                                            .color = ColorSpec{.fixed = kNotchText}})));
+  d.sysGpuPct->setPosition(16.0F + 2 * cardStep + 16.0F, cardY + 44.0F);
+  d.sysGpuTemp = static_cast<Label*>(t->addChild(ui::label({.text = "— °C", .fontSize = 12.0F,
+                                                             .color = ColorSpec{.fixed = kNotchTextMuted}})));
+  d.sysGpuTemp->setPosition(16.0F + 2 * cardStep + 16.0F, cardY + 80.0F);
+  d.sysGpuBar = static_cast<ProgressBar*>(t->addChild(ui::progressBar({
+      .fill = ColorSpec{.fixed = kNotchText}, .radius = 3.0F, .progress = 0.0F,
+      .width = 197.0F, .height = 6.0F})));
+  d.sysGpuBar->setPosition(16.0F + 2 * cardStep + 16.0F, cardY + 124.0F);
+
+  // Disk & Network row.
+  d.sysDiskUsed = static_cast<Label*>(t->addChild(ui::label({.text = "0 GB", .fontSize = 28.0F,
+                                                              .fontWeight = FontWeight::Bold,
+                                                            .color = ColorSpec{.fixed = kNotchText}})));
+  d.sysDiskUsed->setPosition(16.0F + 3 * cardStep + 16.0F, cardY + 44.0F);
+  d.sysDiskTotal = static_cast<Label*>(t->addChild(ui::label({.text = "/ 0 GB", .fontSize = 13.0F,
+                                                               .color = ColorSpec{.fixed = kNotchTextMuted}})));
+  d.sysDiskTotal->setPosition(16.0F + 3 * cardStep + 90.0F, cardY + 48.0F);
+  d.sysDiskPct = static_cast<Label*>(t->addChild(ui::label({.text = "0%", .fontSize = 12.0F,
+                                                            .color = ColorSpec{.fixed = kNotchTextMuted}})));
+  d.sysDiskPct->setPosition(16.0F + 3 * cardStep + 16.0F, cardY + 80.0F);
+  d.sysDiskBar = static_cast<ProgressBar*>(t->addChild(ui::progressBar({
+      .fill = ColorSpec{.fixed = kNotchText}, .radius = 3.0F, .progress = 0.0F,
+      .width = 197.0F, .height = 6.0F})));
+  d.sysDiskBar->setPosition(16.0F + 3 * cardStep + 16.0F, cardY + 124.0F);
+
+  d.sysNetRx = static_cast<Label*>(t->addChild(ui::label({.text = "RX: 0 B/s", .fontSize = 11.0F,
+                                                           .color = ColorSpec{.fixed = kNotchTextMuted}})));
+  d.sysNetRx->setPosition(16.0F + 3 * cardStep + 16.0F, cardY + 100.0F);
+  d.sysNetTx = static_cast<Label*>(t->addChild(ui::label({.text = "TX: 0 B/s", .fontSize = 11.0F,
+                                                           .color = ColorSpec{.fixed = kNotchTextMuted}})));
+  d.sysNetTx->setPosition(16.0F + 3 * cardStep + 16.0F, cardY + 116.0F);
+}
+
+// ===========================================================================
+// Tab 11 — Snippets
+// ===========================================================================
+void Bar::buildNotchTabSnippets(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  Node* t = d.tabs[11];
+
+  // Left sidebar: snippet list.
+  auto sidebar = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
+                          .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
+                          .radius = 14.0F, .width = 270.0F, .height = 192.0F});
+  sidebar->setPosition(16.0F, 6.0F);
+  t->addChild(std::move(sidebar));
+
+  auto sideTitle = ui::label({.text = "Snippets", .fontSize = 14.0F,
+                              .fontWeight = FontWeight::Bold, .color = ColorSpec{.fixed = kNotchText}});
+  sideTitle->setPosition(32.0F, 14.0F);
+  t->addChild(std::move(sideTitle));
+
+  d.snippetsSidebar = static_cast<Node*>(t->addChild(ui::node({.x = 16.0F, .y = 44.0F,
+                                                                 .width = 270.0F, .height = 148.0F,
+                                                                 .clipChildren = true})));
+
+  // Right editor.
+  auto editorCard = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
+                             .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
+                             .radius = 14.0F, .width = 670.0F, .height = 192.0F});
+  editorCard->setPosition(298.0F, 6.0F);
+  t->addChild(std::move(editorCard));
+
+  auto nameInput = ui::input({.placeholder = "Snippet name", .fontSize = 13.0F,
+                              .controlHeight = 34.0F, .width = 638.0F});
+  nameInput->setPosition(298.0F + 16.0F, 6.0F + 12.0F);
+  nameInput->setFrameVisible(true);
+  d.snippetsNameInput = static_cast<Input*>(t->addChild(std::move(nameInput)));
+
+  auto textInput = ui::input({.placeholder = "Snippet text — {date}, {time} and {clipboard}",
+                              .fontSize = 13.0F, .controlHeight = 108.0F, .width = 638.0F});
+  textInput->setPosition(298.0F + 16.0F, 6.0F + 58.0F);
+  textInput->setMultiline(true);
+  textInput->setFrameVisible(true);
+  d.snippetsTextInput = static_cast<Input*>(t->addChild(std::move(textInput)));
+
+  // Bottom action pills.
+  const float btnY = 6.0F + 162.0F;
+  const float btnW = 140.0F;
+  const float btnGap = 16.0F;
+  float btnX = 298.0F + 16.0F;
+
+  {
+    auto btn = makeHoverButton(instance, "device-floppy", nullptr,
+                               [this]() { kLog.info("snippets save"); },
+                               btnW, 34.0F);
+    d.snippetsSaveBtn = btn.get();
+    d.snippetsSaveBtn->setPosition(btnX, btnY);
+    t->addChild(std::move(btn));
+  }
+  btnX += btnW + btnGap;
+
+  {
+    auto btn = makeHoverButton(instance, "plus", nullptr,
+                               [this]() { kLog.info("snippets new"); },
+                               btnW, 34.0F);
+    d.snippetsNewBtn = btn.get();
+    d.snippetsNewBtn->setPosition(btnX, btnY);
+    t->addChild(std::move(btn));
+  }
+  btnX += btnW + btnGap;
+
+  {
+    auto btn = makeHoverButton(instance, "clipboard", nullptr,
+                               [this]() { kLog.info("snippets paste"); },
+                               btnW, 34.0F);
+    d.snippetsPasteBtn = btn.get();
+    d.snippetsPasteBtn->setPosition(btnX, btnY);
+    t->addChild(std::move(btn));
+  }
+  btnX += btnW + btnGap;
+
+  {
+    auto btn = makeHoverButton(instance, "trash", nullptr,
+                               [this]() { kLog.info("snippets delete"); },
+                               btnW, 34.0F);
+    d.snippetsDeleteBtn = btn.get();
+    d.snippetsDeleteBtn->setPosition(btnX, btnY);
+    t->addChild(std::move(btn));
+  }
+}
+
+// ===========================================================================
+// Tab 12 — Tools
+// ===========================================================================
+void Bar::buildNotchTabTools(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  Node* t = d.tabs[12];
+
+  const float cardW = 470.0F;
+  const float cardH = 68.0F;
+  const float cardGap = 16.0F;
+  const float cardX0 = 16.0F;
+  const float cardY0 = 6.0F;
+
+  static constexpr const char* kToolTitles[4] = {"Color eyedropper", "Screen capture",
+                                                  "Clean keyboard", "Terminal"};
+  static constexpr const char* toolSubtitles[4] = {
+      "Click any pixel — the hex is copied",
+      "Region -> clipboard and the shelf",
+      "Lock input for 30 s (Esc unlocks)",
+      "Launch terminal window"};
+  static constexpr const char* toolGlyphs[4] = {"color-picker", "crop", "lock", "terminal"};
+
+  for (int i = 0; i < 4; ++i) {
+    const int row = i / 2;
+    const int col = i % 2;
+    const float x = cardX0 + static_cast<float>(col) * (cardW + cardGap);
+    const float y = cardY0 + static_cast<float>(row) * (cardH + cardGap);
+
+    auto card = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
+                         .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
+                         .radius = 12.0F, .width = cardW, .height = cardH});
+    card->setPosition(x, y);
+    auto* cardPtr = static_cast<Box*>(t->addChild(std::move(card)));
+    d.toolCards[i] = cardPtr;
+
+    auto glyph = notchIcon(t, x + 16.0F, y + (cardH - 18.0F) * 0.5F, 18.0F, toolGlyphs[i], kNotchText);
+    (void)glyph;
+
+    auto title = ui::label({.text = kToolTitles[i], .fontSize = 13.0F,
+                            .fontWeight = FontWeight::Bold, .color = ColorSpec{.fixed = kNotchText}});
+    title->setPosition(x + 48.0F, y + 12.0F);
+    t->addChild(std::move(title));
+
+    auto subtitle = ui::label({.text = toolSubtitles[i], .fontSize = 11.0F,
+                               .color = ColorSpec{.fixed = kNotchTextMuted}});
+    subtitle->setPosition(x + 48.0F, y + 30.0F);
+    t->addChild(std::move(subtitle));
+
+    auto area = ui::inputArea({.x = x, .y = y, .width = cardW, .height = cardH,
+                               .onClick = [this, i](const InputArea::PointerData&) {
+                                 switch (i) {
+                                   case 0: std::system("hyprpicker -a 2>/dev/null &"); break;
+                                   case 1: std::system("grim -g \"$(slurp)\" - | wl-copy 2>/dev/null &"); break;
+                                   case 2: std::system("notify-send 'Keyboard locked' '30s' 2>/dev/null &"); break;
+                                   case 3: {
+                                     const char* term = std::getenv("TERMINAL");
+                                     std::string cmd = (term ? term : "kitty");
+                                     cmd += " &";
+                                     std::system(cmd.c_str());
+                                     break;
+                                   }
+                                 }
+                               }});
+    t->addChild(std::move(area));
+  }
+
+  // Bottom toggle row.
+  const float toggleY = cardY0 + 2 * (cardH + cardGap) + 8.0F;
+  const float toggleW = 200.0F;
+  const float toggleH = 36.0F;
+
+  {
+    auto btn = makeHoverButton(instance, "pin", nullptr,
+                               [this]() { kLog.info("tool pin toggle"); },
+                               toggleW, toggleH);
+    d.toolPinToggle = btn.get();
+    d.toolPinToggle->setPosition(cardX0, toggleY);
+    t->addChild(std::move(btn));
+  }
+
+  d.toolPinLabel = static_cast<Label*>(t->addChild(ui::label({.text = "Keep notch pinned on open",
+                                                              .fontSize = 12.0F,
+                                                              .color = ColorSpec{.fixed = kNotchText}})));
+  d.toolPinLabel->setPosition(cardX0 + 44.0F, toggleY + 10.0F);
+
+  {
+    auto btn = makeHoverButton(instance, "device-floppy", nullptr,
+                               [this]() { kLog.info("tool auto-save toggle"); },
+                               toggleW, toggleH);
+    d.toolAutoSaveToggle = btn.get();
+    d.toolAutoSaveToggle->setPosition(cardX0 + cardW + cardGap, toggleY);
+    t->addChild(std::move(btn));
+  }
+
+  d.toolAutoSaveLabel = static_cast<Label*>(t->addChild(ui::label({.text = "Auto-save captures to Shelf",
+                                                                     .fontSize = 12.0F,
+                                                                     .color = ColorSpec{.fixed = kNotchText}})));
+  d.toolAutoSaveLabel->setPosition(cardX0 + cardW + cardGap + 44.0F, toggleY + 10.0F);
+}
+
+void Bar::scheduleNotchCollapse(BarInstance& instance) {
+  instance.notchCollapseTimer.stop();
+  instance.notchCollapseTimer.start(
+      kNotchCollapseDelayMs,
+      [inst = &instance, this] {
+        if (inst == nullptr || inst->pointerInside || inst->surface == nullptr) {
+          return;
+        }
+        animateNotchExpand(*inst, false);
+      });
+}
+
+void Bar::animateNotchExpand(BarInstance& instance, bool expand) {
+  if (expand && instance.notchProgress >= 1.0F) {
+    instance.notchCollapseTimer.stop();
+    return;
+  }
+  if (!expand && instance.notchProgress <= 0.0F) {
+    return;
+  }
+  instance.notchCollapseTimer.stop();
+  instance.animations.cancelForOwner(&instance);
+  const float from = instance.notchProgress;
+  const float to = expand ? 1.0F : 0.0F;
+  if (expand) {
+    instance.notchExpandStartedAt = std::chrono::steady_clock::now();
+    kLog.info("notch expand: logical={}x{}", static_cast<std::uint32_t>(kNotchExpandedWidth),
+              static_cast<std::uint32_t>(kNotchExpandedHeight));
+    instance.surface->requestSize(static_cast<std::uint32_t>(kNotchExpandedWidth),
+                                  static_cast<std::uint32_t>(kNotchExpandedHeight));
+    instance.surface->setKeyboardInteractivity(LayerShellKeyboard::OnDemand);
+  } else {
+    instance.surface->setKeyboardInteractivity(LayerShellKeyboard::None);
+  }
+  instance.notchAnimationId = instance.animations.animate(
+      from, to, static_cast<float>(kNotchSpringDurationMs.count()), Easing::Spring,
+      [inst = &instance, this](float v) {
+        inst->notchProgress = v;
+        recomputeNotchGeometry(*inst);
+        if (inst->surface != nullptr) {
+          inst->surface->requestLayout();
+          inst->surface->requestRedraw();
+        }
+      },
+      [inst = &instance, this, expand] {
+        if (expand) {
+          inst->notchProgress = 1.0F;
+        } else {
+          inst->notchProgress = 0.0F;
+          // Only shrink the surface once the collapse animation completes.
+          if (inst->surface != nullptr) {
+            inst->surface->requestSize(static_cast<std::uint32_t>(kNotchCollapsedWidth),
+                                       static_cast<std::uint32_t>(kNotchCollapsedHeight));
+          }
+        }
+        recomputeNotchGeometry(*inst);
+        if (inst->surface != nullptr) {
+          inst->surface->requestLayout();
+          inst->surface->requestRedraw();
+        }
+      },
+      &instance);
+  recomputeNotchGeometry(instance);
+  if (instance.surface != nullptr) {
+    instance.surface->requestLayout();
+    instance.surface->requestRedraw();
+  }
+}
+
+void Bar::handleNotchDataDeviceEvent(
+    wl_surface* surface, ShelfDragEvent type, wl_data_offer* offer, std::uint32_t serial, double /*sx*/, double /*sy*/
+) {
+  BarInstance* instance = nullptr;
+  for (auto& inst : m_instances) {
+    if (inst != nullptr && inst->isNotchMode && inst->surface != nullptr
+        && inst->surface->wlSurface() == surface) {
+      instance = inst.get();
+      break;
+    }
+  }
+  if (instance == nullptr) {
+    return;
+  }
+
+  switch (type) {
+    case ShelfDragEvent::DragEnter: {
+      // Advertise that we accept text/uri-list (with the enter serial), set the copy action so
+      // compositors (e.g. Niri) show a valid drop cursor over the layer surface, keep the offer for
+      // the drop, and expand/pin the notch onto the Shelf tab so the drop target stays visible.
+      if (offer != nullptr) {
+        wl_data_offer_accept(offer, serial, "text/uri-list");
+        wl_data_offer_set_actions(offer, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+                                  WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+        m_dragOffer = offer;
+        m_dragSerial = serial;
+      }
+      setNotchActiveTab(*instance, 4);
+      animateNotchExpand(*instance, true);
+      instance->notchPinned = true;
+      break;
+    }
+    case ShelfDragEvent::DragLeave:
+      m_dragOffer = nullptr;
+      instance->notchPinned = false;
+      break;
+    case ShelfDragEvent::DragMotion:
+      // Re-accept on every motion so the drop cursor stays valid while hovering the notch surface.
+      if (m_dragOffer != nullptr) {
+        wl_data_offer_accept(m_dragOffer, m_dragSerial, "text/uri-list");
+        wl_data_offer_set_actions(m_dragOffer, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+                                  WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+      }
+      break;
+    case ShelfDragEvent::DragDrop: {
+      if (m_dragOffer == nullptr) {
+        break;
+      }
+      int pipeFds[2] = {-1, -1};
+      if (pipe(pipeFds) != 0) {
+        m_dragOffer = nullptr;
+        break;
+      }
+      // Request the URI list from the source app, close our write end immediately, and flush the
+      // display so the source receives the receive() request without waiting on the main thread.
+      wl_data_offer_receive(m_dragOffer, "text/uri-list", pipeFds[1]);
+      close(pipeFds[1]);
+      wl_display_flush(m_platform->wayland().display());
+
+      // Finish and release the offer on the main thread right away so the source is not left
+      // waiting and pointer input is never stuck after the drop.
+      wl_data_offer* const dragOffer = m_dragOffer;
+      m_dragOffer = nullptr;
+      instance->notchPinned = false;
+      wl_data_offer_finish(dragOffer);
+      wl_data_offer_destroy(dragOffer);
+
+      // Read the pipe on a background thread (never block the Wayland event loop), then stage the
+      // files and flag a main-thread shelf refresh.
+      std::weak_ptr<bool> guard = m_shelfAlive;
+      std::thread([this, guard, readFd = pipeFds[0]]() mutable {
+        if (auto g = guard.lock(); !g) {
+          close(readFd);
+          return;
+        }
+        // Non-blocking read with a 1s poll timeout so a misbehaving source cannot hang forever.
+        const int flags = fcntl(readFd, F_GETFL, 0);
+        if (flags >= 0) {
+          fcntl(readFd, F_SETFL, flags | O_NONBLOCK);
+        }
+        std::string data;
+        char buf[4096];
+        bool done = false;
+        while (!done) {
+          struct pollfd pfd = {.fd = readFd, .events = POLLIN};
+          const int pr = poll(&pfd, 1, 1000);
+          if (pr <= 0) {
+            done = true;
+            break;
+          }
+          const ssize_t n = read(readFd, buf, sizeof(buf));
+          if (n > 0) {
+            data.append(buf, static_cast<std::size_t>(n));
+          } else if (n == 0) {
+            done = true;
+          } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            done = true;
+          }
+        }
+        close(readFd);
+
+        // Percent-decode file:// URIs (e.g. "My%20File.txt" -> "My File.txt") before staging.
+        auto percentDecode = [](std::string s) {
+          std::string out;
+          out.reserve(s.size());
+          auto hex = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+          };
+          for (std::size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '%' && i + 2 < s.size()) {
+              const int a = hex(s[i + 1]);
+              const int b = hex(s[i + 2]);
+              if (a >= 0 && b >= 0) {
+                out.push_back(static_cast<char>((a << 4) | b));
+                i += 2;
+                continue;
+              }
+            }
+            out.push_back(s[i]);
+          }
+          return out;
+        };
+
+        std::vector<std::string> paths;
+        std::size_t start = 0;
+        while (start < data.size()) {
+          const std::size_t nl = data.find('\n', start);
+          std::string line = (nl == std::string::npos) ? data.substr(start) : data.substr(start, nl - start);
+          while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+            line.pop_back();
+          }
+          if (line.rfind("file://", 0) == 0) {
+            line = line.substr(7);
+          }
+          line = percentDecode(line);
+          if (!line.empty()) {
+            paths.push_back(std::move(line));
+          }
+          if (nl == std::string::npos) {
+            break;
+          }
+          start = nl + 1;
+        }
+
+        std::error_code ecCopy;
+        const std::filesystem::copy_options opts =
+            std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing;
+        for (const auto& path : paths) {
+          std::filesystem::copy(path, m_shelfDir / std::filesystem::path(path).filename(), opts, ecCopy);
+        }
+        shelfScan();
+
+        // Flag a main-thread refresh so the Shelf cards repaint cleanly off the event loop.
+        DeferredCall::callLater([this] { m_shelfRefreshNeeded = true; });
+      }).detach();
+      break;
+    }
+  }
+}
+
+bool Bar::handleNotchPointerEvent(BarInstance& instance, const PointerEvent& event) {
+  const float sx = static_cast<float>(event.sx);
+  const float sy = static_cast<float>(event.sy);
+  switch (event.type) {
+  case PointerEvent::Type::Enter: {
+    instance.pointerInside = true;
+    instance.lastPointerSx = sx;
+    instance.lastPointerSy = sy;
+    instance.inputDispatcher.pointerEnter(sx, sy, event.serial);
+    m_hoveredInstance = &instance;
+    if (instance.notchCollapseTimer.active()) {
+      instance.notchCollapseTimer.stop();
+    }
+    if (instance.barConfig.notchHoverExpand && instance.notchProgress < 1.0F) {
+      animateNotchExpand(instance, true);
+    }
+    return true;
+  }
+  case PointerEvent::Type::Leave: {
+    instance.pointerInside = false;
+    instance.lastPointerSx = sx;
+    instance.lastPointerSy = sy;
+    instance.inputDispatcher.pointerLeave();
+    if (m_hoveredInstance == &instance) {
+      m_hoveredInstance = nullptr;
+    }
+    // Ignore leaves within the guard window after expansion starts: Niri's
+    // Wayland buffer-resize wl_pointer::leave must not cancel a fresh expansion.
+    const auto now = std::chrono::steady_clock::now();
+    if (instance.notchExpandStartedAt.has_value()
+        && now - *instance.notchExpandStartedAt < kNotchLeaveGuardMs) {
+      return true;
+    }
+    // On Wayland Leave the reported cursor coords are stale (often still inside
+    // the surface). Always schedule the collapse timer unless pinned or a popup
+    // is open; Enter/Motion inside the notch cancel it before 250ms elapses.
+    if (!instance.notchPinned && instance.attachedPopupCount == 0) {
+      scheduleNotchCollapse(instance);
+    }
+    return true;
+  }
+  case PointerEvent::Type::Motion: {
+    instance.lastPointerSx = sx;
+    instance.lastPointerSy = sy;
+    if (instance.pointerInside) {
+      instance.inputDispatcher.pointerMotion(sx, sy, 0);
+      // Pointer moved inside the notch: cancel any pending collapse timer.
+      if (instance.notchCollapseTimer.active()) {
+        instance.notchCollapseTimer.stop();
+      }
+    }
+    return true;
+  }
+  case PointerEvent::Type::Button: {
+    instance.lastPointerSx = sx;
+    instance.lastPointerSy = sy;
+    const bool consumed = instance.inputDispatcher.pointerButton(
+        sx, sy, event.button, event.pressed, event.serial, event.time, event.touch);
+    if (event.pressed && !consumed) {
+      if (instance.notchProgress >= 1.0F) {
+        // Expanded: surface-level press on empty space falls through so inner
+        // buttons receive clicks normally.
+        return false;
+      }
+      animateNotchExpand(instance, true);
+      return true;
+    }
+    return consumed;
+  }
+  case PointerEvent::Type::Axis:
+    // Clipboard tab: forward pointer wheel scrolling anywhere over the
+    // clipboard list area directly to ClipboardPanel's VirtualGridView so the
+    // user never has to touch the scrollbar.
+    if (instance.notchActiveTab == 2 && m_clipboardPanel != nullptr &&
+        sy >= kNotchContentY && sy <= kNotchContentY + kNotchContentH &&
+        sx >= kNotchContentX && sx <= kNotchContentX + kNotchContentW) {
+      m_clipboardPanel->scrollBy(-static_cast<float>(event.axisValue) * 40.0F);
+      return true;
+    }
+    // Alerts tab: forward pointer wheel scrolling anywhere over the
+    // notification list area, invalidating so updateNotchContent() re-renders.
+    if (instance.notchActiveTab == 3 && m_notifications != nullptr &&
+        sy >= kNotchContentY && sy <= kNotchContentY + kNotchContentH &&
+        sx >= kNotchContentX && sx <= kNotchContentX + kNotchContentW) {
+      auto& d = instance.notchDashboard;
+      const int maxScroll = std::max(0, static_cast<int>(m_notifications->all().size()) - 3);
+      if (event.axisValue > 0.0 && d.notificationsScrollIndex > 0) {
+        d.notificationsScrollIndex--;
+      } else if (event.axisValue < 0.0 && d.notificationsScrollIndex < maxScroll) {
+        d.notificationsScrollIndex++;
+      }
+      d.notificationsSnapshotHash = "0"; // force immediate re-render
+      return true;
+    }
+    // Shelf tab: forward horizontal pointer wheel scrolling anywhere over the
+    // staged-file list area, invalidating so updateNotchShelf() re-renders.
+    if (instance.notchActiveTab == 4 &&
+        sy >= kNotchContentY && sy <= kNotchContentY + kNotchContentH &&
+        sx >= kNotchContentX && sx <= kNotchContentX + kNotchContentW) {
+      auto& d = instance.notchDashboard;
+      if (event.axisValue > 0.0 && d.shelfScrollIndex > 0) {
+        d.shelfScrollIndex--;
+      } else if (event.axisValue < 0.0) {
+        d.shelfScrollIndex++;
+      }
+      d.shelfSnapshotHash = "0"; // force immediate re-render
+      return true;
+    }
+    // Notes tab: forward pointer wheel scrolling over the notes list area (y=158..308).
+    if (instance.notchActiveTab == 5 &&
+        sy >= kNotchContentY + 54.0F && sy <= kNotchContentY + kNotchContentH &&
+        sx >= kNotchContentX && sx <= kNotchContentX + kNotchContentW) {
+      auto& d = instance.notchDashboard;
+      const int maxScroll = std::max(0, static_cast<int>(d.notesEntries.size()) - 3);
+      if (event.axisValue > 0.0 && d.notesScrollIndex > 0) {
+        d.notesScrollIndex--;
+      } else if (event.axisValue < 0.0 && d.notesScrollIndex < maxScroll) {
+        d.notesScrollIndex++;
+      }
+      d.notesSnapshotHash = "0"; // force immediate re-render
+      return true;
+    }
+    // Home tab Column 4: Bluetooth device list vertical scroll.
+    if (instance.notchActiveTab == 0 && m_bluetooth != nullptr &&
+        sy >= kNotchContentY && sy <= kNotchContentY + kNotchContentH &&
+        sx >= kNotchContentX + 836.0F && sx <= kNotchContentX + 984.0F) {
+      auto& d = instance.notchDashboard;
+      const int devCount = static_cast<int>(m_bluetooth->devices().size());
+      const int maxScroll = std::max(0, devCount - 4);
+      if (event.axisValue > 0.0 && d.homeBtScrollIndex > 0) {
+        d.homeBtScrollIndex--;
+      } else if (event.axisValue < 0.0 && d.homeBtScrollIndex < maxScroll) {
+        d.homeBtScrollIndex++;
+      }
+      return true;
+    }
+    // Sound tab: vertical wheel scroll over the per-app stream rows area
+    // (tab-relative y=48..204, i.e. global y=152..308) when more than 3 apps exist.
+    if (instance.notchActiveTab == 8 && m_audio != nullptr &&
+        sy >= kNotchContentY + 48.0F && sy <= kNotchContentY + kNotchContentH &&
+        sx >= kNotchContentX && sx <= kNotchContentX + kNotchContentW) {
+      auto& d = instance.notchDashboard;
+      // Count unique applications across playback and recording streams.
+      std::unordered_set<std::string> appNames;
+      for (const auto& s : m_audio->state().programOutputs) {
+        appNames.insert(s.applicationName.empty() ? s.name : s.applicationName);
+      }
+      for (const auto& s : m_audio->state().sourceOutputs) {
+        appNames.insert(s.applicationName.empty() ? s.name : s.applicationName);
+      }
+      const int appCount = static_cast<int>(appNames.size());
+      const int maxScroll = std::max(0, appCount - 3);
+      if (event.axisValue > 0.0 && d.soundStreamScrollIndex > 0) {
+        d.soundStreamScrollIndex--;
+      } else if (event.axisValue < 0.0 && d.soundStreamScrollIndex < maxScroll) {
+        d.soundStreamScrollIndex++;
+      }
+      d.soundStreamSnapshotHash = "0"; // force immediate re-render
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
 void Bar::updateWidgets(BarInstance& instance) {
+  // Notch mode renders no widgets; skip updates so unattached widgets never
+  // dereference null containers.
+  if (instance.isNotchMode) {
+    return;
+  }
   if (m_renderContext == nullptr || instance.surface == nullptr) {
     return;
   }
@@ -3730,6 +8980,20 @@ void Bar::prepareFrame(BarInstance& instance, bool needsUpdate, bool needsLayout
 
   m_renderContext->makeCurrent(instance.surface->renderTarget());
   Renderer& renderer = instance.surface->renderTarget().renderer();
+
+  if (instance.isNotchMode) {
+    // The notch owns its geometry; widget update/layout never apply to it.
+    // Live BarServices values (clock, battery, media, weather, ...) are refreshed
+    // every frame so the Home / Music tabs stay animated during the spring.
+    // The dashboard is laid out every frame so that text/glyph nodes keep their
+    // measured (non-zero) bounds as live values change.
+    {
+      UiPhaseScope layoutPhase(UiPhase::Layout);
+      updateNotchContent(instance);
+      layoutNotchContent(instance, renderer);
+    }
+    return;
+  }
 
   if (needsUpdate) {
     UiPhaseScope updatePhase(UiPhase::Update);
@@ -3797,6 +9061,9 @@ bool Bar::onPointerEvent(const PointerEvent& event) {
     }
     if (routeWidgetPopups(*targetInstance)) {
       return true;
+    }
+    if (targetInstance->isNotchMode) {
+      return handleNotchPointerEvent(*targetInstance, event);
     }
   } else {
     for (const auto& instance : m_instances) {
@@ -3940,6 +9207,22 @@ bool Bar::onPointerEvent(const PointerEvent& event) {
   }
 
   return consumed;
+}
+
+bool Bar::onKeyboardEvent(const KeyboardEvent& event) {
+  // Forward wl_keyboard events to the focused notched-bar text input (calendar reminder or notes
+  // quick input) so typing + Enter works from the expanded bar surface, mirroring ClipboardPanel.
+  wl_surface* const kbSurface = m_platform->wayland().lastKeyboardSurface();
+  BarInstance* const inst = instanceForSurface(kbSurface);
+  if (inst == nullptr || inst->surface == nullptr || !inst->isNotchMode) {
+    return false;
+  }
+  InputArea* const focused = inst->inputDispatcher.focusedArea();
+  if (focused == nullptr || focused->textInputClient() == nullptr) {
+    return false;
+  }
+  inst->inputDispatcher.keyEvent(event.sym, event.utf32, event.modifiers, event.pressed, event.preedit);
+  return true;
 }
 
 BarInstance* Bar::instanceForSurface(wl_surface* surface) const noexcept {
