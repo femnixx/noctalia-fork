@@ -4470,9 +4470,11 @@ void Bar::layoutNotchDashboard(BarInstance& instance, Renderer& renderer, float 
     // after any layout() pass that might override build-time setPosition values.
     if (d.soundMasterMuteBtn != nullptr) {
       d.soundMasterMuteBtn->setPosition(208.0F, 6.0F);
+      d.soundMasterMuteBtn->layout(renderer);
     }
     if (d.soundMicMuteBtn != nullptr) {
       d.soundMicMuteBtn->setPosition(690.0F, 6.0F);
+      d.soundMicMuteBtn->layout(renderer);
     }
     if (d.soundMasterVolume != nullptr) {
       d.soundMasterVolume->setPosition(246.0F, 12.0F);
@@ -4493,10 +4495,10 @@ void Bar::layoutNotchDashboard(BarInstance& instance, Renderer& renderer, float 
       d.soundSourceName->setPosition(506.0F, (36.0F - d.soundSourceName->height()) * 0.5F);
     }
     if (d.soundSinkChevronGlyph != nullptr) {
-      d.soundSinkChevronGlyph->setPosition(162.0F, 11.0F);
+      d.soundSinkChevronGlyph->setPosition(162.0F, 15.0F);
     }
     if (d.soundSourceChevronGlyph != nullptr) {
-      d.soundSourceChevronGlyph->setPosition(644.0F, 11.0F);
+      d.soundSourceChevronGlyph->setPosition(644.0F, 15.0F);
     }
   }
   // Lay out calendar month navigation arrows so their click hit-boxes are non-zero.
@@ -8332,7 +8334,7 @@ void Bar::buildNotchTabSound(BarInstance& instance) {
   d.soundSinkChevronGlyph = static_cast<Glyph*>(sp->addChild(ui::glyph({.glyph = "chevron-down",
                                                                          .glyphSize = 14.0F,
                                                                          .color = ColorSpec{.fixed = kNotchTextMuted}})));
-  d.soundSinkChevronGlyph->setPosition(162.0F, 11.0F);
+  d.soundSinkChevronGlyph->setPosition(162.0F, 15.0F);
 
   auto sinkArea = ui::inputArea({.x = 16.0F, .y = 4.0F, .width = 186.0F, .height = 36.0F,
                                  .onClick = notchVoidClick([this, &instance, &d]() {
@@ -8352,6 +8354,7 @@ void Bar::buildNotchTabSound(BarInstance& instance) {
       },
       32.0F, 16.0F);
   masterMuteBtn->setPosition(208.0F, 6.0F);
+  masterMuteBtn->layout(instance.surface->renderTarget().renderer());
   d.soundMasterMuteBtn = masterMuteBtn.get();
   sp->addChild(std::move(masterMuteBtn));
 
@@ -8390,7 +8393,7 @@ void Bar::buildNotchTabSound(BarInstance& instance) {
   d.soundSourceChevronGlyph = static_cast<Glyph*>(sp->addChild(ui::glyph({.glyph = "chevron-down",
                                                                            .glyphSize = 14.0F,
                                                                            .color = ColorSpec{.fixed = kNotchTextMuted}})));
-  d.soundSourceChevronGlyph->setPosition(644.0F, 11.0F);
+  d.soundSourceChevronGlyph->setPosition(644.0F, 15.0F);
 
   auto sourceArea = ui::inputArea({.x = 498.0F, .y = 4.0F, .width = 186.0F, .height = 36.0F,
                                    .onClick = notchVoidClick([this, &instance, &d]() {
@@ -8410,6 +8413,7 @@ void Bar::buildNotchTabSound(BarInstance& instance) {
       },
       32.0F, 16.0F);
   micMuteBtn->setPosition(690.0F, 6.0F);
+  micMuteBtn->layout(instance.surface->renderTarget().renderer());
   d.soundMicMuteBtn = micMuteBtn.get();
   sp->addChild(std::move(micMuteBtn));
 
