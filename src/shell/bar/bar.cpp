@@ -4465,6 +4465,39 @@ void Bar::layoutNotchDashboard(BarInstance& instance, Renderer& renderer, float 
     for (auto* row : d.soundStreamRows) {
       row->layout(renderer);
     }
+
+    // Hard-align every Sound top-strip element to the same horizontal row (center y = 22)
+    // after any layout() pass that might override build-time setPosition values.
+    if (d.soundMasterMuteBtn != nullptr) {
+      d.soundMasterMuteBtn->setPosition(208.0F, 6.0F);
+    }
+    if (d.soundMicMuteBtn != nullptr) {
+      d.soundMicMuteBtn->setPosition(690.0F, 6.0F);
+    }
+    if (d.soundMasterVolume != nullptr) {
+      d.soundMasterVolume->setPosition(246.0F, 12.0F);
+    }
+    if (d.soundMicVolume != nullptr) {
+      d.soundMicVolume->setPosition(728.0F, 12.0F);
+    }
+    if (d.soundMasterPct != nullptr) {
+      d.soundMasterPct->setPosition(444.0F, 14.0F);
+    }
+    if (d.soundMicPct != nullptr) {
+      d.soundMicPct->setPosition(926.0F, 14.0F);
+    }
+    if (d.soundSinkName != nullptr) {
+      d.soundSinkName->setPosition(24.0F, (36.0F - d.soundSinkName->height()) * 0.5F);
+    }
+    if (d.soundSourceName != nullptr) {
+      d.soundSourceName->setPosition(506.0F, (36.0F - d.soundSourceName->height()) * 0.5F);
+    }
+    if (d.soundSinkChevronGlyph != nullptr) {
+      d.soundSinkChevronGlyph->setPosition(162.0F, 11.0F);
+    }
+    if (d.soundSourceChevronGlyph != nullptr) {
+      d.soundSourceChevronGlyph->setPosition(644.0F, 11.0F);
+    }
   }
   // Lay out calendar month navigation arrows so their click hit-boxes are non-zero.
   if (instance.notchActiveTab == 6) {
@@ -8319,6 +8352,7 @@ void Bar::buildNotchTabSound(BarInstance& instance) {
       },
       32.0F, 16.0F);
   masterMuteBtn->setPosition(208.0F, 6.0F);
+  d.soundMasterMuteBtn = masterMuteBtn.get();
   sp->addChild(std::move(masterMuteBtn));
 
   // Output slider: x=244, y=12, w=194 (20px control centered at y=22).
@@ -8376,6 +8410,7 @@ void Bar::buildNotchTabSound(BarInstance& instance) {
       },
       32.0F, 16.0F);
   micMuteBtn->setPosition(690.0F, 6.0F);
+  d.soundMicMuteBtn = micMuteBtn.get();
   sp->addChild(std::move(micMuteBtn));
 
   // Input slider: x=728, y=12, w=192 (20px control centered at y=22).
