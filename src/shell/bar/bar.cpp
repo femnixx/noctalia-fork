@@ -5828,7 +5828,7 @@ void Bar::updateNotchContent(BarInstance& instance) {
                                      .color = ColorSpec{.fixed = kNotchText},
                                      .maxWidth = 175.0F, .maxLines = 1,
                                      .ellipsize = TextEllipsize::End});
-          nameLbl->setPosition(rowX + 48.0F, absY + 13.0F);
+          nameLbl->setPosition(rowX + 48.0F, absY + 14.0F);
           d.soundStreamList->addChild(std::move(nameLbl));
 
           // Mute button: volume/volume-off or microphone/microphone-off.
@@ -5841,12 +5841,12 @@ void Bar::updateNotchContent(BarInstance& instance) {
                   else m_audio->setProgramOutputMuted(id, !muted);
                 }
               },
-              30.0F, 20.0F);
-          muteBtn->setPosition(rowX + 906.0F, absY + 7.0F);
+              32.0F, 16.0F);
+          muteBtn->setPosition(rowX + 906.0F, absY + 6.0F);
           muteBtn->layout(renderer);
           d.soundStreamList->addChild(std::move(muteBtn));
 
-          // Stream slider: x=236, y=10, width=606, explicitly sized + laid out.
+          // Stream slider: x=236, y=12, width=606, explicitly sized + laid out.
           auto slider = static_cast<Slider*>(d.soundStreamList->addChild(ui::slider({
               .minValue = 0.0F, .maxValue = 1.0F, .step = 0.01F,
               .value = std::clamp(s.volume, 0.0f, 1.0f),
@@ -5861,7 +5861,7 @@ void Bar::updateNotchContent(BarInstance& instance) {
                 }
               },
           })));
-          slider->setPosition(rowX + 236.0F, absY + 10.0F);
+          slider->setPosition(rowX + 236.0F, absY + 12.0F);
           slider->setSize(606.0F, slider->height());
           slider->layout(renderer);
 
@@ -5870,7 +5870,7 @@ void Bar::updateNotchContent(BarInstance& instance) {
                                     .fontSize = 12.0F,
                                     .color = ColorSpec{.fixed = rgbHex(0x8E8E93)}});
           pctLbl->measure(appRenderer);
-          pctLbl->setPosition(rowX + 852.0F + (42.0F - pctLbl->width()), absY + 13.0F);
+          pctLbl->setPosition(rowX + 852.0F + (42.0F - pctLbl->width()), absY + 14.0F);
           d.soundStreamList->addChild(std::move(pctLbl));
         }
       }
@@ -8288,16 +8288,18 @@ void Bar::buildNotchTabSound(BarInstance& instance) {
   sp->addChild(std::move(sinkPill));
 
   d.soundSinkName = static_cast<Label*>(sp->addChild(ui::label({.text = "", .fontSize = 13.0F,
-                                                                  .fontWeight = FontWeight::Bold,
-                                                                  .color = ColorSpec{.fixed = kNotchText},
-                                                                  .maxWidth = 140.0F, .maxLines = 1,
-                                                                  .ellipsize = TextEllipsize::End})));
-  d.soundSinkName->setPosition(24.0F, 11.0F);
+                                                                   .fontWeight = FontWeight::Bold,
+                                                                   .color = ColorSpec{.fixed = kNotchText},
+                                                                   .maxWidth = 142.0F, .maxLines = 1,
+                                                                   .ellipsize = TextEllipsize::End})));
+  d.soundSinkName->measure(instance.surface->renderTarget().renderer());
+  const float pillLocalY = (36.0F - d.soundSinkName->height()) * 0.5F;
+  d.soundSinkName->setPosition(24.0F, pillLocalY);
 
   d.soundSinkChevronGlyph = static_cast<Glyph*>(sp->addChild(ui::glyph({.glyph = "chevron-down",
                                                                          .glyphSize = 14.0F,
                                                                          .color = ColorSpec{.fixed = kNotchTextMuted}})));
-  d.soundSinkChevronGlyph->setPosition(160.0F, 11.0F);
+  d.soundSinkChevronGlyph->setPosition(162.0F, 11.0F);
 
   auto sinkArea = ui::inputArea({.x = 16.0F, .y = 4.0F, .width = 186.0F, .height = 36.0F,
                                  .onClick = notchVoidClick([this, &instance, &d]() {
@@ -8315,24 +8317,24 @@ void Bar::buildNotchTabSound(BarInstance& instance) {
           }
         }
       },
-      30.0F, 20.0F);
-  masterMuteBtn->setPosition(208.0F, 7.0F);
+      32.0F, 16.0F);
+  masterMuteBtn->setPosition(208.0F, 6.0F);
   sp->addChild(std::move(masterMuteBtn));
 
-  // Output slider: x=244, y=10, w=194.
+  // Output slider: x=244, y=12, w=194 (20px control centered at y=22).
   d.soundMasterVolume = static_cast<Slider*>(sp->addChild(ui::slider({
       .minValue = 0.0F, .maxValue = 1.0F, .step = 0.01F, .value = 0.65F,
       .trackHeight = Style::sliderTrackHeight, .thumbSize = Style::sliderThumbSize,
-      .controlHeight = Style::controlHeightSm, .width = 194.0F,
+      .controlHeight = Style::controlHeightSm, .width = 192.0F,
       .onValueChanged = [this](double value) {
         if (m_audio != nullptr) m_audio->setVolume(static_cast<float>(value));
       },
   })));
-  d.soundMasterVolume->setPosition(244.0F, 13.0F);
+  d.soundMasterVolume->setPosition(246.0F, 12.0F);
 
   d.soundMasterPct = static_cast<Label*>(sp->addChild(ui::label({.text = "65%", .fontSize = 12.0F,
-                                                                   .color = ColorSpec{.fixed = kNotchTextMuted}})));
-  d.soundMasterPct->setPosition(444.0F, 11.0F);
+                                                                    .color = ColorSpec{.fixed = kNotchTextMuted}})));
+  d.soundMasterPct->setPosition(444.0F, 14.0F);
 
   // ===== Input half (x = 498 .. 968) =====
   // Input source selector pill: x=498, y=4, w=186, h=36, radius 10, #141416 + 1px #2B2B2F border.
@@ -8343,16 +8345,18 @@ void Bar::buildNotchTabSound(BarInstance& instance) {
   sp->addChild(std::move(sourcePill));
 
   d.soundSourceName = static_cast<Label*>(sp->addChild(ui::label({.text = "", .fontSize = 13.0F,
-                                                                   .fontWeight = FontWeight::Bold,
-                                                                   .color = ColorSpec{.fixed = kNotchText},
-                                                                   .maxWidth = 140.0F, .maxLines = 1,
-                                                                   .ellipsize = TextEllipsize::End})));
-  d.soundSourceName->setPosition(506.0F, 11.0F);
+                                                                    .fontWeight = FontWeight::Bold,
+                                                                    .color = ColorSpec{.fixed = kNotchText},
+                                                                    .maxWidth = 142.0F, .maxLines = 1,
+                                                                    .ellipsize = TextEllipsize::End})));
+  d.soundSourceName->measure(instance.surface->renderTarget().renderer());
+  const float sourcePillLocalY = (36.0F - d.soundSourceName->height()) * 0.5F;
+  d.soundSourceName->setPosition(506.0F, sourcePillLocalY);
 
   d.soundSourceChevronGlyph = static_cast<Glyph*>(sp->addChild(ui::glyph({.glyph = "chevron-down",
                                                                            .glyphSize = 14.0F,
                                                                            .color = ColorSpec{.fixed = kNotchTextMuted}})));
-  d.soundSourceChevronGlyph->setPosition(642.0F, 11.0F);
+  d.soundSourceChevronGlyph->setPosition(644.0F, 11.0F);
 
   auto sourceArea = ui::inputArea({.x = 498.0F, .y = 4.0F, .width = 186.0F, .height = 36.0F,
                                    .onClick = notchVoidClick([this, &instance, &d]() {
@@ -8370,24 +8374,24 @@ void Bar::buildNotchTabSound(BarInstance& instance) {
           }
         }
       },
-      30.0F, 20.0F);
-  micMuteBtn->setPosition(690.0F, 7.0F);
+      32.0F, 16.0F);
+  micMuteBtn->setPosition(690.0F, 6.0F);
   sp->addChild(std::move(micMuteBtn));
 
-  // Input slider: x=726, y=10, w=194.
+  // Input slider: x=728, y=12, w=192 (20px control centered at y=22).
   d.soundMicVolume = static_cast<Slider*>(sp->addChild(ui::slider({
       .minValue = 0.0F, .maxValue = 1.0F, .step = 0.01F, .value = 0.65F,
       .trackHeight = Style::sliderTrackHeight, .thumbSize = Style::sliderThumbSize,
-      .controlHeight = Style::controlHeightSm, .width = 194.0F,
+      .controlHeight = Style::controlHeightSm, .width = 192.0F,
       .onValueChanged = [this](double value) {
         if (m_audio != nullptr) m_audio->setMicVolume(static_cast<float>(value));
       },
   })));
-  d.soundMicVolume->setPosition(726.0F, 13.0F);
+  d.soundMicVolume->setPosition(728.0F, 12.0F);
 
   d.soundMicPct = static_cast<Label*>(sp->addChild(ui::label({.text = "65%", .fontSize = 12.0F,
                                                               .color = ColorSpec{.fixed = kNotchTextMuted}})));
-  d.soundMicPct->setPosition(926.0F, 11.0F);
+  d.soundMicPct->setPosition(926.0F, 14.0F);
 
   t->addChild(std::move(strip));
 
