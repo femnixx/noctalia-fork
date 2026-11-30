@@ -175,6 +175,17 @@ struct NotchDashboard {
   Glyph* musicVolumeMuteGlyph = nullptr; // Music tab volume mute toggle glyph
   Label* musicVolumePct = nullptr; // Music tab volume percentage readout
   bool musicIdle = false; // current idle state for Music tab
+  // Music tab idle state ("Nothing Playing / Idle")
+  Node* musicIdleGroup = nullptr; // idle group node in left area
+  Glyph* musicIdleGlyph = nullptr; // 48px disc glyph
+  Label* musicIdleTitle = nullptr; // "Nothing Playing"
+  Label* musicIdleSubtitle = nullptr; // "Idle"
+  // Transport button containers for show/hide when idle
+  Flex* musicTransportShuffle = nullptr;
+  Flex* musicTransportPrev = nullptr;
+  Flex* musicTransportPlayPause = nullptr;
+  Flex* musicTransportNext = nullptr;
+  Flex* musicTransportRepeat = nullptr;
   Node* musicLyricsCard = nullptr;
   Label* musicLyrics = nullptr;
   std::chrono::steady_clock::time_point lastMprisPositionRefresh = {}; // throttle MPRIS position refresh

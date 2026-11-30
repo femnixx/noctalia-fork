@@ -4870,34 +4870,49 @@ void Bar::updateNotchContent(BarInstance& instance) {
   }
 
   // ---- Idle state: Music tab ----
-  // Clear artwork, reset timestamps, show "Nothing Playing / Idle" when no session.
-  const bool wantMusicIdle = !mprisActive;
-  if (d.musicIdle != wantMusicIdle) {
+  // Hide media controls + show "Nothing Playing / Idle" when no active session (Stopped / Closed /
+  // Empty Title); show media controls + hide idle group when Playing or Paused with non-empty title.
+  const bool wantMusicIdle = !hasActiveSession;
+  if (d.musicIdleGroup != nullptr && d.musicIdle != wantMusicIdle) {
     d.musicIdle = wantMusicIdle;
+    d.musicIdleGroup->setVisible(wantMusicIdle);
+    const bool showMedia = !wantMusicIdle;
+    // Hide/show normal music controls.
+    if (d.musicAlbumArt != nullptr) d.musicAlbumArt->setVisible(showMedia);
+    if (d.musicTitle != nullptr) d.musicTitle->setVisible(showMedia);
+    if (d.musicArtist != nullptr) d.musicArtist->setVisible(showMedia);
+    if (d.musicAlbum != nullptr) d.musicAlbum->setVisible(showMedia);
+    if (d.musicSeek != nullptr) d.musicSeek->setVisible(showMedia);
+    if (d.musicElapsed != nullptr) d.musicElapsed->setVisible(showMedia);
+    if (d.musicRemaining != nullptr) d.musicRemaining->setVisible(showMedia);
+    if (d.musicTransportShuffle != nullptr) d.musicTransportShuffle->setVisible(showMedia);
+    if (d.musicTransportPrev != nullptr) d.musicTransportPrev->setVisible(showMedia);
+    if (d.musicTransportPlayPause != nullptr) d.musicTransportPlayPause->setVisible(showMedia);
+    if (d.musicTransportNext != nullptr) d.musicTransportNext->setVisible(showMedia);
+    if (d.musicTransportRepeat != nullptr) d.musicTransportRepeat->setVisible(showMedia);
+    if (d.musicVolumeMuteGlyph != nullptr) d.musicVolumeMuteGlyph->setVisible(showMedia);
+    if (d.musicVolume != nullptr) d.musicVolume->setVisible(showMedia);
+    if (d.musicVolumePct != nullptr) d.musicVolumePct->setVisible(showMedia);
     if (wantMusicIdle) {
-      // Clear artwork.
+      // Clear artwork, reset timestamps, set idle text.
       if (d.musicAlbumArt != nullptr) {
         d.musicAlbumArt->clear(notchRenderer);
         d.musicAlbumArt->setVisible(false);
         m_lastMusicArtUrl.clear();
       }
-      // Set idle text.
       if (d.musicTitle != nullptr) d.musicTitle->setText("Nothing Playing");
       if (d.musicArtist != nullptr) d.musicArtist->setText("Idle");
-      if (d.musicAlbum != nullptr) {
-        d.musicAlbum->setVisible(false);
-      }
-      // Reset seek/timestamps.
+      if (d.musicAlbum != nullptr) d.musicAlbum->setVisible(false);
       if (d.musicSeek != nullptr) d.musicSeek->setValue(0.0F);
       if (d.musicElapsed != nullptr) d.musicElapsed->setText("00:00");
       if (d.musicRemaining != nullptr) d.musicRemaining->setText("-00:00");
       if (d.musicPlayPause != nullptr) d.musicPlayPause->setGlyph("media-play");
-    }
-  } else if (!wantMusicIdle && !mediaTitle.empty()) {
-    // Session is active: ensure Music tab shows real info (already set above).
-    // Re-show artwork if hidden.
-    if (d.musicAlbumArt != nullptr && !d.musicAlbumArt->hasImage() && !mediaArtUrl.empty()) {
-      d.musicAlbumArt->setVisible(true);
+    } else if (!mediaTitle.empty()) {
+      // Session is active: ensure Music tab shows real info (already set above).
+      // Re-show artwork if hidden.
+      if (d.musicAlbumArt != nullptr && !d.musicAlbumArt->hasImage() && !mediaArtUrl.empty()) {
+        d.musicAlbumArt->setVisible(true);
+      }
     }
   }
 
@@ -6848,6 +6863,15 @@ d.musicRemaining->setSize(44.0F, 14.0F);
                                      (i == 2) ? &d.musicPlayPause : nullptr,
                                      transportActions[i], 34.0F, transportBtnSizes[i]);
     btn->setPosition(btnX, transportBtnY);
+    // Store container refs so we can hide/show them in idle state.
+    Flex* btnPtr = btn.get();
+    switch (i) {
+      case 0: d.musicTransportShuffle = btnPtr; break;
+      case 1: d.musicTransportPrev = btnPtr; break;
+      case 2: d.musicTransportPlayPause = btnPtr; break;
+      case 3: d.musicTransportNext = btnPtr; break;
+      case 4: d.musicTransportRepeat = btnPtr; break;
+    }
     t->addChild(std::move(btn));
   }
 
@@ -6915,6 +6939,26 @@ d.musicRemaining->setSize(44.0F, 14.0F);
                                                                              .textAlign = TextAlign::Center})));
   d.musicLyrics->setVisible(true);
   d.musicLyrics->setPosition(10.0F, 70.0F);
+
+  // Idle group: shown when no MPRIS session is active ("Nothing Playing" / "Idle").
+  // Positioned at tab origin; children sit at absolute tab coords (disc 228,78 / title 292,80 / subtitle 292,102).
+  {
+    auto idleGroup = ui::node({.x = 0.0F, .y = 0.0F, .width = kNotchContentW, .height = kNotchContentH,
+                               .participatesInLayout = false});
+    auto* ig = idleGroup.get();
+    d.musicIdleGlyph = static_cast<Glyph*>(ig->addChild(ui::glyph({.glyph = "disc", .glyphSize = 48.0F,
+                                                                   .color = ColorSpec{.fixed = rgbHex(0x8E8E93)}})));
+    d.musicIdleGlyph->setPosition(228.0F, 78.0F);
+    d.musicIdleTitle = static_cast<Label*>(ig->addChild(ui::label({.text = "Nothing Playing", .fontSize = 16.0F,
+                                                                   .fontWeight = FontWeight::Bold,
+                                                                   .color = ColorSpec{.fixed = kNotchText}})));
+    d.musicIdleTitle->setPosition(292.0F, 80.0F);
+    d.musicIdleSubtitle = static_cast<Label*>(ig->addChild(ui::label({.text = "Idle", .fontSize = 13.0F,
+                                                                      .color = ColorSpec{.fixed = kNotchTextMuted}})));
+    d.musicIdleSubtitle->setPosition(292.0F, 102.0F);
+    d.musicIdleGroup = static_cast<Node*>(t->addChild(std::move(idleGroup)));
+    d.musicIdleGroup->setVisible(false);
+  }
 }
 
 void Bar::buildNotchTabClipboard(BarInstance& instance) {
