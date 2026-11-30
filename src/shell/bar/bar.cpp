@@ -5257,289 +5257,340 @@ void Bar::updateNotchContent(BarInstance& instance) {
       loadedPinned = std::move(sortedPinned);
     }
 
-    // Compute snapshot hash.
+    // Compute snapshot hash (note content only — scroll position excluded so scrolling
+    // does not force a full widget rebuild).
     std::string newHash;
     for (std::size_t i = 0; i < loadedNotes.size(); ++i) {
       newHash += loadedNotes[i].first + "|" + loadedNotes[i].second + "|" +
                  (loadedPinned[i] ? "1" : "0") + ";";
     }
-    if (newHash != d.notesSnapshotHash) {
+    const bool contentChanged = (newHash != d.notesSnapshotHash);
+    if (contentChanged) {
       d.notesSnapshotHash = newHash;
       d.notesEntries = std::move(loadedNotes);
       d.notesPinned = std::move(loadedPinned);
+    }
 
-      // Clear old cards and the empty-state label.
-      for (auto* card : d.notesCards) {
-        d.notesListContainer->removeChild(card);
-      }
-      d.notesCards.clear();
-      if (d.notesEmptyLabel != nullptr) {
-        d.notesListContainer->removeChild(d.notesEmptyLabel);
-        d.notesEmptyLabel = nullptr;
-      }
+    // Clamp smooth scroll offset (always, even when content unchanged).
+    const float contentH = static_cast<float>(d.notesEntries.size()) * 48.0F;
+    const float viewportH = 146.0F;
+    const float maxScrollY = std::max(0.0F, contentH - viewportH);
+    if (d.notesScrollY < 0.0F) d.notesScrollY = 0.0F;
+    if (d.notesScrollY > maxScrollY) d.notesScrollY = maxScrollY;
 
-      // Clamp smooth scroll offset.
-      const float contentH = static_cast<float>(d.notesEntries.size()) * 48.0F;
-      const float viewportH = 150.0F;
-      const float maxScrollY = std::max(0.0F, contentH - viewportH);
-      if (d.notesScrollY < 0.0F) d.notesScrollY = 0.0F;
-      if (d.notesScrollY > maxScrollY) d.notesScrollY = maxScrollY;
+    // Ensure exactly 4 fixed note slots exist.
+    while (d.noteSlots.size() < 4) {
+      d.noteSlots.emplace_back();
+    }
 
-      // Render cards whose 48px row intersects the viewport (y = i*48 - notesScrollY).
-      const float cardH = 42.0F;
-      const float cardW = 952.0F;
-      int visibleRow = 0;
-      for (std::size_t i = 0; i < d.notesEntries.size() && visibleRow < 6; ++i) {
-        const auto& [noteText, noteTs] = d.notesEntries[i];
-        const bool pinned = i < d.notesPinned.size() && d.notesPinned[i];
-        const float y = static_cast<float>(i) * 48.0F - d.notesScrollY;
-        if (y + cardH <= 0.0F) {
-          continue; // card scrolled above the viewport
-        }
-        if (y >= viewportH) {
-          break; // remaining cards are below the viewport
-        }
-        ++visibleRow;
+    // Render visible entries into the 4 fixed slots (y = row*48 - notesScrollY).
+    const float cardH = 42.0F;
+    const float cardW = 952.0F;
+    int visibleRow = 0;
+    for (std::size_t i = static_cast<size_t>(d.notesScrollY / 48.0F);
+         i < d.notesEntries.size() && visibleRow < 4; ++i, ++visibleRow) {
+      const auto& [noteText, noteTs] = d.notesEntries[i];
+      const bool pinned = i < d.notesPinned.size() && d.notesPinned[i];
+      const float y = static_cast<float>(i) * 48.0F - d.notesScrollY;
 
-        auto card = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
-                             .border = pinned ? ColorSpec{.fixed = kNotchAccent}
-                                              : ColorSpec{.fixed = kNotchHairline},
-                             .borderWidth = pinned ? 2.0F : 1.0F,
-                             .radius = 10.0F, .width = cardW, .height = cardH});
-        card->setPosition(0.0F, y);
-        auto* cardPtr = static_cast<Box*>(d.notesListContainer->addChild(std::move(card)));
-        d.notesCards.push_back(cardPtr);
+      auto& slot = d.noteSlots[visibleRow];
 
-        // Left icon: 16px file-text glyph.
-        auto icon = ui::glyph({.glyph = "file-text", .glyphSize = 16.0F,
-                               .color = pinned ? ColorSpec{.fixed = kNotchAccent}
-                                               : ColorSpec{.fixed = kNotchTextMuted}});
-        icon->setPosition(12.0F, y + 14.0F);
-        d.notesListContainer->addChild(std::move(icon));
+      // Create slot sub-elements lazily on first content change.
+      if (contentChanged || slot.card == nullptr) {
+        if (slot.card == nullptr) {
+          auto card = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
+                               .border = pinned ? ColorSpec{.fixed = kNotchAccent} : ColorSpec{.fixed = kNotchHairline},
+                               .borderWidth = pinned ? 2.0F : 1.0F,
+                               .radius = 10.0F, .width = cardW, .height = cardH});
+          card->setPosition(0.0F, 0.0F);
+          slot.card = static_cast<Box*>(d.notesListContainer->addChild(std::move(card)));
 
-        // Note text.
-        auto textLbl = ui::label({.text = noteText, .fontSize = 13.0F,
-                                  .fontWeight = FontWeight::Bold,
-                                  .color = ColorSpec{.fixed = kNotchText},
-                                  .maxWidth = 760.0F, .maxLines = 1, .ellipsize = TextEllipsize::End});
-        textLbl->setPosition(38.0F, y + 7.0F);
-        d.notesListContainer->addChild(std::move(textLbl));
+          auto icon = ui::glyph({.glyph = "file-text", .glyphSize = 16.0F,
+                                 .color = pinned ? ColorSpec{.fixed = kNotchAccent} : ColorSpec{.fixed = kNotchTextMuted}});
+          icon->setPosition(12.0F, 14.0F);
+          slot.icon = static_cast<Glyph*>(d.notesListContainer->addChild(std::move(icon)));
 
-        // Timestamp.
-        auto tsLbl = ui::label({.text = noteTs, .fontSize = 11.0F,
-                                .color = ColorSpec{.fixed = kNotchTextMuted}});
-        tsLbl->setPosition(38.0F, y + 25.0F);
-        d.notesListContainer->addChild(std::move(tsLbl));
+          auto textLbl = ui::label({.text = "", .fontSize = 13.0F,
+                                    .fontWeight = FontWeight::Bold,
+                                    .color = ColorSpec{.fixed = kNotchText},
+                                    .maxWidth = 760.0F, .maxLines = 1,
+                                    .ellipsize = TextEllipsize::End});
+          textLbl->setPosition(38.0F, 7.0F);
+          slot.title = static_cast<Label*>(d.notesListContainer->addChild(std::move(textLbl)));
 
-        // Copy button.
-        auto copyBtn = this->makeHoverButton(instance, "copy", nullptr,
-                                             [this, &d, noteText]() {
-                                               if (m_clipboard != nullptr) {
-                                                 m_clipboard->copyText(noteText);
-                                               }
-                                               d.notesSnapshotHash = "0";
-                                             },
-                                             26.0F, 26.0F);
-        copyBtn->setPosition(842.0F, y + 9.0F);
-        d.notesListContainer->addChild(std::move(copyBtn));
+          auto tsLbl = ui::label({.text = "", .fontSize = 11.0F,
+                                  .color = ColorSpec{.fixed = kNotchTextMuted}});
+          tsLbl->setPosition(38.0F, 25.0F);
+          slot.timestamp = static_cast<Label*>(d.notesListContainer->addChild(std::move(tsLbl)));
 
-        // Trash button (x=914).
-        auto trashBtn = this->makeHoverButton(instance, "trash", nullptr,
-                                              [this, &d, noteText, i]() {
-                                                // Remove note from notes.json.
-                                                std::filesystem::path trashNotesPath =
-                                                    m_shelfDir.parent_path() / "notes.json";
-                                                std::vector<std::pair<std::string, std::string>> notes;
-                                                {
-                                                  std::ifstream ifs(trashNotesPath);
-                                                  if (ifs) {
-                                                    std::string content(
-                                                        (std::istreambuf_iterator<char>(ifs)),
-                                                        std::istreambuf_iterator<char>());
-                                                    std::size_t pos = 0;
-                                                    while ((pos = content.find("\"text\"", pos)) !=
-                                                           std::string::npos) {
-                                                      std::size_t colon = content.find(':', pos);
-                                                      std::size_t q1 = content.find('"', colon + 1);
-                                                      std::size_t q2 = content.find('"', q1 + 1);
-                                                      if (q1 != std::string::npos &&
-                                                          q2 != std::string::npos) {
-                                                        std::string nt =
-                                                            content.substr(q1 + 1, q2 - q1 - 1);
-                                                        std::size_t tsPos =
-                                                            content.find("\"timestamp\"", q2);
-                                                        if (tsPos != std::string::npos) {
-                                                          std::size_t tcolon =
-                                                              content.find(':', tsPos);
-                                                          std::size_t tq1 =
-                                                              content.find('"', tcolon + 1);
-                                                          std::size_t tq2 =
-                                                              content.find('"', tq1 + 1);
-                                                          if (tq1 != std::string::npos &&
-                                                              tq2 != std::string::npos) {
-                                                            std::string nts =
-                                                                content.substr(tq1 + 1,
-                                                                               tq2 - tq1 - 1);
+          auto copyBtn = this->makeHoverButton(instance, "copy", nullptr,
+                                               [this, &slot]() {
+                                                 if (m_clipboard != nullptr &&
+                                                     slot.title != nullptr) {
+                                                   m_clipboard->copyText(slot.title->text());
+                                                 }
+                                               },
+                                               26.0F, 26.0F);
+          copyBtn->setPosition(842.0F, 9.0F);
+          slot.copyBtn = copyBtn.get();
+          d.notesListContainer->addChild(std::move(copyBtn));
+
+          auto trashBtn = this->makeHoverButton(instance, "trash", nullptr,
+                                                [this, &slot, &d]() {
+                                                  if (slot.title != nullptr) {
+                                                    std::filesystem::path trashNotesPath =
+                                                        m_shelfDir.parent_path() / "notes.json";
+                                                    std::string noteText = slot.title->text();
+                                                    std::vector<std::pair<std::string, std::string>> notes;
+                                                    {
+                                                      std::ifstream ifs(trashNotesPath);
+                                                      if (ifs) {
+                                                        std::string content(
+                                                            (std::istreambuf_iterator<char>(ifs)),
+                                                            std::istreambuf_iterator<char>());
+                                                        std::size_t pos = 0;
+                                                        while ((pos = content.find("\"text\"", pos)) != 
+                                                               std::string::npos) {
+                                                          std::size_t colon = content.find(':', pos);
+                                                          std::size_t q1 = content.find('"', colon + 1);
+                                                          std::size_t q2 = content.find('"', q1 + 1);
+                                                          if (q1 != std::string::npos &&
+                                                              q2 != std::string::npos) {
+                                                            std::string nt =
+                                                                content.substr(q1 + 1, q2 - q1 - 1);
+                                                            std::string nts;
+                                                            std::size_t tsPos =
+                                                                content.find("\"timestamp\"", q2);
+                                                            if (tsPos != std::string::npos) {
+                                                              std::size_t tcolon =
+                                                                  content.find(':', tsPos);
+                                                              std::size_t tq1 =
+                                                                  content.find('"', tcolon + 1);
+                                                              std::size_t tq2 =
+                                                                  content.find('"', tq1 + 1);
+                                                              if (tq1 != std::string::npos &&
+                                                                  tq2 != std::string::npos) {
+                                                                nts =
+                                                                    content.substr(tq1 + 1,
+                                                                                 tq2 - tq1 - 1);
+                                                              }
+                                                            }
                                                             if (nt != noteText) {
                                                               notes.emplace_back(
-                                                                std::move(nt),
-                                                                std::move(nts));
+                                                                  std::move(nt),
+                                                                  std::move(nts));
                                                             }
                                                           }
+                                                          pos = q2 + 1;
                                                         }
                                                       }
-                                                      pos = q2 + 1;
+                                                    }
+                                                    std::ofstream ofs(trashNotesPath);
+                                                    if (ofs) {
+                                                      ofs << "[\n";
+                                                      for (std::size_t j = 0;
+                                                           j < notes.size(); ++j) {
+                                                        ofs << "  {\"text\": \""
+                                                            << notes[j].first << "\", \"timestamp\": \""
+                                                            << notes[j].second << "\"}";
+                                                        if (j + 1 < notes.size()) {
+                                                          ofs << ",";
+                                                        }
+                                                        ofs << "\n";
+                                                      }
+                                                      ofs << "]\n";
+                                                      d.notesSnapshotHash = "0";
                                                     }
                                                   }
-                                                }
-                                                std::ofstream ofs(trashNotesPath);
-                                                if (ofs) {
-                                                  ofs << "[\n";
-                                                  for (std::size_t j = 0; j < notes.size(); ++j) {
-                                                    ofs << "  {\"text\": \""
-                                                        << notes[j].first << "\", \"timestamp\": \""
-                                                        << notes[j].second << "\"}";
-                                                    if (j + 1 < notes.size()) {
-                                                      ofs << ",";
-                                                    }
-                                                    ofs << "\n";
-                                                  }
-                                                  ofs << "]\n";
-                                                }
-                                                d.notesSnapshotHash = "0";
-                                              },
-                                              26.0F, 26.0F);
-        trashBtn->setPosition(874.0F, y + 9.0F);
-        d.notesListContainer->addChild(std::move(trashBtn));
+                                                },
+                                               26.0F, 26.0F);
+          trashBtn->setPosition(874.0F, 9.0F);
+          slot.trashBtn = trashBtn.get();
+          d.notesListContainer->addChild(std::move(trashBtn));
 
-        // Pinned/done toggle pill.
-        auto togglePill = ui::box({.fill = pinned ? ColorSpec{.fixed = kNotchAccent}
-                                                 : ColorSpec{.fixed = kNotchPill},
-                                   .border = ColorSpec{.fixed = kNotchHairline},
-                                   .borderWidth = 1.0F, .radius = 10.0F,
-                                   .width = 36.0F, .height = 20.0F});
-        togglePill->setPosition(906.0F, y + 12.0F);
-        auto* togglePtr = static_cast<Box*>(d.notesListContainer->addChild(std::move(togglePill)));
-        d.notesCards.push_back(togglePtr);
-        auto toggleArea = ui::inputArea({.x = 906.0F, .y = y + 12.0F, .width = 36.0F,
-                                         .height = 20.0F,
-                                         .participatesInLayout = false,
-                                         .onClick = [this, &d, i, togglePtr](const InputArea::PointerData&) {
-                                           // Toggle pinned state and persist.
-                                           std::filesystem::path toggleNotesPath =
-                                               m_shelfDir.parent_path() / "notes.json";
-                                           std::vector<std::pair<std::string, std::string>> notes;
-                                           std::vector<bool> notesPinned2;
-                                           {
-                                             std::ifstream ifs(toggleNotesPath);
-                                             if (ifs) {
-                                               std::string content(
-                                                   (std::istreambuf_iterator<char>(ifs)),
-                                                   std::istreambuf_iterator<char>());
-                                               std::size_t pos = 0;
-                                               while ((pos = content.find("\"text\"", pos)) !=
-                                                      std::string::npos) {
-                                                 std::size_t colon = content.find(':', pos);
-                                                 std::size_t q1 = content.find('"', colon + 1);
-                                                 std::size_t q2 = content.find('"', q1 + 1);
-                                                 if (q1 != std::string::npos &&
-                                                     q2 != std::string::npos) {
-                                                   std::string nt =
-                                                       content.substr(q1 + 1, q2 - q1 - 1);
-                                                   std::string nts;
-                                                   std::size_t tsPos =
-                                                       content.find("\"timestamp\"", q2);
-                                                   if (tsPos != std::string::npos) {
-                                                     std::size_t tcolon =
-                                                         content.find(':', tsPos);
-                                                     std::size_t tq1 =
-                                                         content.find('"', tcolon + 1);
-                                                     std::size_t tq2 =
-                                                         content.find('"', tq1 + 1);
-                                                     if (tq1 != std::string::npos &&
-                                                         tq2 != std::string::npos) {
-                                                       nts =
-                                                           content.substr(tq1 + 1,
-                                                                          tq2 - tq1 - 1);
+          auto togglePill = ui::box({.fill = pinned ? ColorSpec{.fixed = kNotchAccent} : ColorSpec{.fixed = kNotchPill},
+                                     .border = ColorSpec{.fixed = kNotchHairline},
+                                     .borderWidth = 1.0F, .radius = 10.0F,
+                                     .width = 36.0F, .height = 20.0F});
+          togglePill->setPosition(906.0F, 12.0F);
+          slot.togglePill = static_cast<Box*>(d.notesListContainer->addChild(std::move(togglePill)));
+
+          auto toggleArea = ui::inputArea({.x = 906.0F, .y = 12.0F, .width = 36.0F,
+                                           .height = 20.0F,
+                                           .participatesInLayout = false,
+                                           .onClick = [this, &slot, &d](const InputArea::PointerData&) {
+                                             if (slot.title != nullptr) {
+                                               std::filesystem::path toggleNotesPath =
+                                                   m_shelfDir.parent_path() / "notes.json";
+                                               std::string noteText = slot.title->text();
+                                               std::vector<std::pair<std::string, std::string>> notes;
+                                               std::vector<bool> notesPinned2;
+                                               {
+                                                 std::ifstream ifs(toggleNotesPath);
+                                                 if (ifs) {
+                                                   std::string content(
+                                                       (std::istreambuf_iterator<char>(ifs)),
+                                                       std::istreambuf_iterator<char>());
+                                                   std::size_t pos = 0;
+                                                   while ((pos = content.find("\"text\"", pos)) != 
+                                                          std::string::npos) {
+                                                     std::size_t colon = content.find(':', pos);
+                                                     std::size_t q1 = content.find('"', colon + 1);
+                                                     std::size_t q2 = content.find('"', q1 + 1);
+                                                     if (q1 != std::string::npos &&
+                                                         q2 != std::string::npos) {
+                                                       std::string nt =
+                                                           content.substr(q1 + 1, q2 - q1 - 1);
+                                                       std::string nts;
+                                                       std::size_t tsPos =
+                                                           content.find("\"timestamp\"", q2);
+                                                       if (tsPos != std::string::npos) {
+                                                         std::size_t tcolon =
+                                                               content.find(':', tsPos);
+                                                         std::size_t tq1 =
+                                                               content.find('"', tcolon + 1);
+                                                         std::size_t tq2 =
+                                                               content.find('"', tq1 + 1);
+                                                         if (tq1 != std::string::npos &&
+                                                             tq2 != std::string::npos) {
+                                                           nts =
+                                                               content.substr(tq1 + 1,
+                                                                              tq2 - tq1 - 1);
+                                                         }
+                                                       }
+                                                       bool np = false;
+                                                       std::size_t pPos =
+                                                           content.find("\"pinned\"", q2);
+                                                       if (pPos != std::string::npos &&
+                                                             pPos <
+                                                               content.find("\"text\"", q2 + 1)) {
+                                                         std::size_t pcolon =
+                                                               content.find(':', pPos);
+                                                         std::size_t pval =
+                                                               content.find_first_not_of(
+                                                                   " \t\n\r", pcolon + 1);
+                                                         if (pval != std::string::npos &&
+                                                             content[pval] == 't') {
+                                                           np = true;
+                                                         }
+                                                       }
+                                                       notes.emplace_back(std::move(nt),
+                                                                          std::move(nts));
+                                                       notesPinned2.push_back(np);
                                                      }
+                                                     pos = q2 + 1;
                                                    }
-                                                   bool np = false;
-                                                   std::size_t pPos =
-                                                       content.find("\"pinned\"", q2);
-                                                   if (pPos != std::string::npos &&
-                                                       pPos <
-                                                           content.find("\"text\"", q2 + 1)) {
-                                                     std::size_t pcolon =
-                                                         content.find(':', pPos);
-                                                     std::size_t pval =
-                                                         content.find_first_not_of(
-                                                             " \t\n\r", pcolon + 1);
-                                                     if (pval != std::string::npos &&
-                                                         content[pval] == 't') {
-                                                       np = true;
-                                                     }
-                                                   }
-                                                   notes.emplace_back(std::move(nt),
-                                                                      std::move(nts));
-                                                   notesPinned2.push_back(np);
                                                  }
-                                                 pos = q2 + 1;
                                                }
-                                             }
-                                           }
-                                           if (i < notesPinned2.size()) {
-                                             notesPinned2[i] = !notesPinned2[i];
-                                           }
-                                           std::ofstream ofs(toggleNotesPath);
-                                           if (ofs) {
-                                             ofs << "[\n";
-                                             for (std::size_t j = 0;
-                                                  j < notes.size(); ++j) {
-                                               ofs << "  {\"text\": \""
-                                                   << notes[j].first
-                                                   << "\", \"timestamp\": \""
-                                                   << notes[j].second
-                                                   << "\", \"pinned\": "
-                                                   << (notesPinned2[j] ? "true" : "false")
-                                                   << "}";
-                                               if (j + 1 < notes.size()) {
-                                                 ofs << ",";
+                                               // Toggle this note's pinned state by matching text+timestamp.
+                                               for (std::size_t j = 0;
+                                                    j < d.notesEntries.size(); ++j) {
+                                                 if (d.notesEntries[j].first == noteText &&
+                                                     d.notesEntries[j].second == 
+                                                        slot.timestamp->text()) {
+                                                   if (j < notesPinned2.size()) {
+                                                     notesPinned2[j] = !notesPinned2[j];
+                                                   }
+                                                   break;
+                                                 }
                                                }
-                                               ofs << "\n";
+                                               std::ofstream ofs(toggleNotesPath);
+                                               if (ofs) {
+                                                 ofs << "[\n";
+                                                 for (std::size_t j = 0;
+                                                      j < notes.size(); ++j) {
+                                                   ofs << "  {\"text\": \""
+                                                         << notes[j].first << "\", \"timestamp\": \""
+                                                         << notes[j].second << "\"}";
+                                                   if (j + 1 < notes.size()) {
+                                                     ofs << ",";
+                                                   }
+                                                   ofs << "\n";
+                                                 }
+                                                 ofs << "]\n";
+                                               }
+                                               d.notesSnapshotHash = "0";
                                              }
-                                             ofs << "]\n";
-                                           }
-                                           d.notesSnapshotHash = "0";
-                                         }});
-        d.notesListContainer->addChild(std::move(toggleArea));
+                                           }});
+          d.notesListContainer->addChild(std::move(toggleArea));
+          slot.toggleArea = toggleArea.get();
+        }
+
+        // Update slot content for this entry.
+        if (slot.title != nullptr) slot.title->setText(noteText);
+        if (slot.timestamp != nullptr) slot.timestamp->setText(noteTs);
+        if (slot.icon != nullptr) {
+          slot.icon->setColor(pinned ? ColorSpec{.fixed = kNotchAccent} : ColorSpec{.fixed = kNotchTextMuted});
+        }
+        if (slot.card != nullptr) {
+          slot.card->setBorder(pinned ? kNotchAccent : kNotchHairline,
+                               pinned ? 2.0F : 1.0F);
+        }
+        if (slot.togglePill != nullptr) {
+          slot.togglePill->setFill(pinned ? ColorSpec{.fixed = kNotchAccent} : ColorSpec{.fixed = kNotchPill});
+        }
       }
 
-      // Slim right scrollbar thumb (tab-relative x = 974) when more than 3 notes fit.
-      if (d.notesScrollbarThumb != nullptr) {
-        auto removed = d.tabs[5]->removeChild(d.notesScrollbarThumb);
-        (void)removed;
-        d.notesScrollbarThumb = nullptr;
+      // Position this slot.
+      slot.card->setPosition(0.0F, y);
+      slot.icon->setPosition(12.0F, y + 14.0F);
+      slot.title->setPosition(38.0F, y + 7.0F);
+      slot.timestamp->setPosition(38.0F, y + 25.0F);
+      slot.copyBtn->setPosition(842.0F, y + 9.0F);
+      slot.trashBtn->setPosition(874.0F, y + 9.0F);
+      slot.togglePill->setPosition(906.0F, y + 12.0F);
+      slot.toggleArea->setPosition(906.0F, y + 12.0F);
+      slot.card->setVisible(true);
+      slot.icon->setVisible(true);
+      slot.title->setVisible(true);
+      slot.timestamp->setVisible(true);
+      slot.copyBtn->setVisible(true);
+      slot.trashBtn->setVisible(true);
+      slot.togglePill->setVisible(true);
+      slot.toggleArea->setVisible(true);
+    }
+
+    // Hide any unused slots.
+    for (int r = visibleRow; r < 4; ++r) {
+      auto& slot = d.noteSlots[r];
+      if (slot.card != nullptr) {
+        slot.card->setVisible(false);
+        slot.icon->setVisible(false);
+        slot.title->setVisible(false);
+        slot.timestamp->setVisible(false);
+        slot.copyBtn->setVisible(false);
+        slot.trashBtn->setVisible(false);
+        slot.togglePill->setVisible(false);
+        slot.toggleArea->setVisible(false);
       }
-      if (d.notesEntries.size() > 3 && maxScrollY > 0.0F) {
-        const float thumbH = std::max(20.0F, viewportH * (viewportH / contentH));
-        const float scrollFrac = d.notesScrollY / maxScrollY;
-        const float thumbY = 52.0F + scrollFrac * (viewportH - thumbH);
-        auto thumb = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x3A3A3F)},
-                              .radius = 2.0F, .width = 4.0F, .height = thumbH});
-        thumb->setPosition(974.0F, thumbY);
-        d.notesScrollbarThumb = static_cast<Box*>(d.tabs[5]->addChild(std::move(thumb)));
-      }
+    }
+
+    // Slim right scrollbar thumb (tab-relative x = 974) when more than 3 notes fit.
+    if (d.notesScrollbarThumb != nullptr) {
+      auto removed = d.tabs[5]->removeChild(d.notesScrollbarThumb);
+      (void)removed;
+      d.notesScrollbarThumb = nullptr;
+    }
+    if (d.notesEntries.size() > 3 && maxScrollY > 0.0F) {
+      const float thumbH = std::max(20.0F, viewportH * (viewportH / contentH));
+      const float scrollFrac = d.notesScrollY / maxScrollY;
+      const float thumbY = 52.0F + scrollFrac * (viewportH - thumbH);
+      auto thumb = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x3A3A3F)},
+                            .radius = 2.0F, .width = 4.0F, .height = thumbH});
+      thumb->setPosition(974.0F, thumbY);
+      d.notesScrollbarThumb = static_cast<Box*>(d.tabs[5]->addChild(std::move(thumb)));
     }
 
     // Show/hide empty state when no notes.
     if (d.notesEmptyLabel == nullptr) {
       auto emptyLbl = ui::label({.text = "No notes yet. Jot something down above.",
                                  .fontSize = 13.0F, .color = ColorSpec{.fixed = kNotchTextMuted}});
-      emptyLbl->setPosition(952.0F * 0.5F - 110.0F, 150.0F * 0.5F - 6.5F);
+      emptyLbl->setPosition(952.0F * 0.5F - 110.0F, 146.0F * 0.5F - 6.5F);
       d.notesEmptyLabel = static_cast<Label*>(
           d.notesListContainer->addChild(std::move(emptyLbl)));
     }
     d.notesEmptyLabel->setVisible(d.notesEntries.empty());
+
   }
 
   // Tab 6 — Calendar: live month label + reminder list for selected date.

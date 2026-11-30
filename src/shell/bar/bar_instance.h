@@ -242,7 +242,18 @@ struct NotchDashboard {
   float notesScrollY = 0.0F;          // smooth pixel scroll offset for notes list
   Box* notesScrollbarThumb = nullptr; // slim right scrollbar thumb (when totalNotes > 3)
   std::string notesSnapshotHash;      // rebuild signature
-  std::vector<Node*> notesCards;      // note card row nodes
+  // Reusable note card slot for scroll-optimized rendering (4 fixed slots).
+  struct NoteSlot {
+    Box* card = nullptr;
+    Glyph* icon = nullptr;
+    Label* title = nullptr;
+    Label* timestamp = nullptr;
+    Flex* copyBtn = nullptr;
+    Flex* trashBtn = nullptr;
+    Box* togglePill = nullptr;
+    InputArea* toggleArea = nullptr;
+  };
+  std::vector<NoteSlot> noteSlots; // 4 fixed reusable slots
 
   // Tab 6 — Calendar
   int calYear = 0;
