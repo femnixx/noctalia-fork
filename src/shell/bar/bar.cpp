@@ -7899,13 +7899,6 @@ void Bar::buildNotchTabCalendar(BarInstance& instance) {
   d.calMonth = tm.tm_mon + 1;
   d.calSelectedDay = tm.tm_mday;
 
-  // Helper: days in month.
-  auto daysInMonth = [](int year, int month) -> int {
-    static constexpr int days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    if (month == 2 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) return 29;
-    return days[month - 1];
-  };
-
   // Left card: monthly calendar grid.
   auto leftCard = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
                            .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
@@ -7916,11 +7909,13 @@ void Bar::buildNotchTabCalendar(BarInstance& instance) {
   // Month navigation row: <  Month YYYY  >
   {
     auto btn = this->makeHoverButton(instance, "chevron-left", nullptr,
-                                     [this, &d]() {
+                                     [this, &d, &instance]() {
                                        if (--d.calMonth < 1) {
                                          d.calMonth = 12;
                                          --d.calYear;
                                        }
+                                       rebuildNotchTabCalendarDayGrid(instance);
+                                       d.calRemindersSnapshotHash = "0";
                                      },
                                      26.0F, 22.0F);
     d.calPrevBtn = btn.get();
@@ -7934,11 +7929,13 @@ void Bar::buildNotchTabCalendar(BarInstance& instance) {
 
   {
     auto btn = this->makeHoverButton(instance, "chevron-right", nullptr,
-                                     [this, &d]() {
+                                     [this, &d, &instance]() {
                                        if (++d.calMonth > 12) {
                                          d.calMonth = 1;
                                          ++d.calYear;
                                        }
+                                       rebuildNotchTabCalendarDayGrid(instance);
+                                       d.calRemindersSnapshotHash = "0";
                                      },
                                      26.0F, 22.0F);
     d.calNextBtn = btn.get();
@@ -7959,79 +7956,8 @@ void Bar::buildNotchTabCalendar(BarInstance& instance) {
     t->addChild(std::move(dayLbl));
   }
 
-  // Date grid: compute starting weekday (0=Sun..6=Sat) and days in month.
-  const int dim = daysInMonth(d.calYear, d.calMonth);
-  std::tm firstDay = {};
-  firstDay.tm_year = d.calYear - 1900;
-  firstDay.tm_mon = d.calMonth - 1;
-  firstDay.tm_mday = 1;
-  std::mktime(&firstDay);
-  const int startCol = firstDay.tm_wday; // 0=Sun..6=Sat, matches kDays order
-  const float cellW = calColW;
-  const float cellH = 22.0F;
-  const float gridY0 = 66.0F;
-
-  // Today pill geometry (26x20, radius 6), centered on today's cell.
-  const float todayPillW = 26.0F;
-  const float todayPillH = 20.0F;
-
-  // Clear any previous day cells.
-  for (auto* card : d.calDayCells) {
-    t->removeChild(card);
-  }
-  d.calDayCells.clear();
-
-  const int todayYear = tm.tm_year + 1900;
-  const int todayMonth = tm.tm_mon + 1;
-  const int todayDay = tm.tm_mday;
-
-  for (int day = 1; day <= dim; ++day) {
-    const int row = (startCol + day - 1) / 7;
-    const int col = (startCol + day - 1) % 7;
-    const float x = calDayX0 + static_cast<float>(col) * cellW;
-    const float y = gridY0 + static_cast<float>(row) * cellH;
-
-    bool isSelected = (d.calSelectedDay == day);
-    bool isToday = (d.calYear == todayYear && d.calMonth == todayMonth && day == todayDay);
-
-    // Compute exact cell center so the today pill and day number align perfectly.
-    const float cellCenterX = x + cellW * 0.5F;
-    const float cellCenterY = y + cellH * 0.5F;
-
-    // Background pill: today = white, selected non-today = #222225.
-    if (isSelected || isToday) {
-      ColorSpec pillFill = isToday ? ColorSpec{.fixed = rgbHex(0xFFFFFF)} : ColorSpec{.fixed = rgbHex(0x222225)};
-      if (isToday) {
-        // Compact today pill centered exactly behind the day number.
-        auto pill = ui::box({.fill = pillFill, .radius = 6.0F,
-                             .width = todayPillW, .height = todayPillH});
-        pill->setPosition(cellCenterX - todayPillW * 0.5F,
-                          cellCenterY - todayPillH * 0.5F);
-        t->addChild(std::move(pill));
-      } else {
-        auto pill = ui::box({.fill = pillFill, .radius = 6.0F,
-                             .width = cellW - 4.0F, .height = cellH - 4.0F});
-        pill->setPosition(x + 2.0F, y + 2.0F);
-        t->addChild(std::move(pill));
-      }
-    }
-
-    auto dayNum = ui::label({.text = std::to_string(day), .fontSize = 12.0F,
-                             .fontWeight = FontWeight::Bold,
-                             .color = ColorSpec{.fixed = isToday ? rgbHex(0x000000)
-                                                                   : (isSelected ? kNotchText : kNotchTextMuted)}});
-    dayNum->measure(instance.surface->renderTarget().renderer());
-    dayNum->setPosition(cellCenterX - dayNum->width() * 0.5F,
-                        cellCenterY - dayNum->height() * 0.5F);
-    t->addChild(std::move(dayNum));
-
-    auto area = ui::inputArea({.x = x, .y = y, .width = cellW, .height = cellH,
-                               .onClick = [this, &d, day](const InputArea::PointerData&) {
-                                 d.calSelectedDay = day;
-                                 d.calRemindersSnapshotHash = "0";
-                               }});
-    t->addChild(std::move(area));
-  }
+  // Day grid: rebuild via helper so month navigation can refresh it.
+  rebuildNotchTabCalendarDayGrid(instance);
 
   d.calGrid = static_cast<Node*>(t->addChild(ui::node({.x = 16.0F, .y = 6.0F,
                                                        .width = 340.0F, .height = 192.0F})));
@@ -8146,8 +8072,98 @@ void Bar::buildNotchTabCalendar(BarInstance& instance) {
   });
   d.calReminderInput = static_cast<Input*>(t->addChild(std::move(reminderInput)));
   d.calReminderList = static_cast<Node*>(t->addChild(ui::node({.x = 384.0F, .y = 92.0F,
-                                                                .width = 568.0F, .height = 96.0F,
-                                                                .clipChildren = true})));
+                                                               .width = 568.0F, .height = 96.0F,
+                                                               .clipChildren = true})));
+}
+
+void Bar::rebuildNotchTabCalendarDayGrid(BarInstance& instance) {
+  auto& d = instance.notchDashboard;
+  Node* t = d.tabs[6];
+  auto now = std::chrono::system_clock::now();
+  std::time_t nowTime = std::chrono::system_clock::to_time_t(now);
+  std::tm tm = *std::localtime(&nowTime);
+  const int todayYear = tm.tm_year + 1900;
+  const int todayMonth = tm.tm_mon + 1;
+  const int todayDay = tm.tm_mday;
+
+  // Clear any previous day cells.
+  for (auto* cell : d.calDayCells) {
+    t->removeChild(cell);
+  }
+  d.calDayCells.clear();
+
+  auto daysInMonth = [](int year, int month) -> int {
+    static constexpr int days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month == 2 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) {
+      return 29;
+    }
+    return days[month - 1];
+  };
+  const int dim = daysInMonth(d.calYear, d.calMonth);
+  std::tm firstDay = {};
+  firstDay.tm_year = d.calYear - 1900;
+  firstDay.tm_mon = d.calMonth - 1;
+  firstDay.tm_mday = 1;
+  std::mktime(&firstDay);
+  const int startCol = firstDay.tm_wday; // 0=Sun..6=Sat, matches kDays order
+
+  const float calColW = 44.0F;
+  const float calDayX0 = 32.0F; // card x=16 + 16px left padding
+  const float cellW = calColW;
+  const float cellH = 22.0F;
+  const float gridY0 = 66.0F;
+  const float todayPillW = 26.0F;
+  const float todayPillH = 20.0F;
+
+  Renderer& renderer = instance.surface->renderTarget().renderer();
+
+  for (int day = 1; day <= dim; ++day) {
+    const int row = (startCol + day - 1) / 7;
+    const int col = (startCol + day - 1) % 7;
+    const float x = calDayX0 + static_cast<float>(col) * cellW;
+    const float y = gridY0 + static_cast<float>(row) * cellH;
+
+    bool isSelected = (d.calSelectedDay == day);
+    bool isToday = (d.calYear == todayYear && d.calMonth == todayMonth && day == todayDay);
+
+    // Compute exact cell center so the today pill and day number align perfectly.
+    const float cellCenterX = x + cellW * 0.5F;
+    const float cellCenterY = y + cellH * 0.5F;
+
+    // Background pill: today = white, selected non-today = #222225.
+    if (isSelected || isToday) {
+      ColorSpec pillFill = isToday ? ColorSpec{.fixed = rgbHex(0xFFFFFF)} : ColorSpec{.fixed = kNotchPill};
+      if (isToday) {
+        // Compact today pill centered exactly behind the day number.
+        auto pill = ui::box({.fill = pillFill, .radius = 6.0F,
+                             .width = todayPillW, .height = todayPillH});
+        pill->setPosition(cellCenterX - todayPillW * 0.5F,
+                          cellCenterY - todayPillH * 0.5F);
+        d.calDayCells.push_back(t->addChild(std::move(pill)));
+      } else {
+        auto pill = ui::box({.fill = pillFill, .radius = 6.0F,
+                             .width = cellW - 4.0F, .height = cellH - 4.0F});
+        pill->setPosition(x + 2.0F, y + 2.0F);
+        d.calDayCells.push_back(t->addChild(std::move(pill)));
+      }
+    }
+
+    auto dayNum = ui::label({.text = std::to_string(day), .fontSize = 12.0F,
+                             .fontWeight = FontWeight::Bold,
+                             .color = ColorSpec{.fixed = isToday ? rgbHex(0x000000)
+                                                                   : (isSelected ? kNotchText : kNotchTextMuted)}});
+    dayNum->measure(renderer);
+    dayNum->setPosition(cellCenterX - dayNum->width() * 0.5F,
+                        cellCenterY - dayNum->height() * 0.5F);
+    d.calDayCells.push_back(t->addChild(std::move(dayNum)));
+
+    auto area = ui::inputArea({.x = x, .y = y, .width = cellW, .height = cellH,
+                               .onClick = [this, &d, day](const InputArea::PointerData&) {
+                                 d.calSelectedDay = day;
+                                 d.calRemindersSnapshotHash = "0";
+                               }});
+    d.calDayCells.push_back(t->addChild(std::move(area)));
+  }
 }
 
 // ===========================================================================

@@ -180,6 +180,7 @@ private:
   void buildNotchTabShelf(BarInstance& instance);
   void buildNotchTabNotes(BarInstance& instance);
   void buildNotchTabCalendar(BarInstance& instance);
+  void rebuildNotchTabCalendarDayGrid(BarInstance& instance);
   void buildNotchTabSearch(BarInstance& instance);
   void buildNotchTabSound(BarInstance& instance);
   void buildNotchTabBluetooth(BarInstance& instance);
