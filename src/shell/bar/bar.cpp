@@ -4744,6 +4744,23 @@ void Bar::layoutNotchDashboard(BarInstance& instance, Renderer& renderer, float 
       d.soundSinkChevronGlyph->setPosition(286.0F, 11.0F);
     }
   }
+  // Bluetooth tab: lay out click hit-boxes so Scan, Power toggle, and settings
+  // gear have non-zero hit bounds and are clickable.
+  if (instance.notchActiveTab == 9) {
+    if (d.btPowerToggleArea != nullptr) {
+      d.btPowerToggleArea->setPosition(262.0F, 13.0F);
+      d.btPowerToggleArea->setSize(40.0F, 22.0F);
+      d.btPowerToggleArea->layout(renderer);
+    }
+    if (d.btSettingsBtn != nullptr) {
+      d.btSettingsBtn->layout(renderer);
+    }
+    if (d.btScanArea != nullptr) {
+      d.btScanArea->setPosition(860.0F, 12.0F);
+      d.btScanArea->setSize(92.0F, 28.0F);
+      d.btScanArea->layout(renderer);
+    }
+  }
   // Lay out calendar month navigation arrows so their click hit-boxes are non-zero.
   if (instance.notchActiveTab == 6) {
     if (d.calPrevBtn != nullptr) d.calPrevBtn->layout(renderer);
@@ -8964,6 +8981,7 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
                                      if (m_bluetooth != nullptr)
                                        m_bluetooth->setPowered(!m_bluetooth->state().powered);
                                    })});
+  d.btPowerToggleArea = static_cast<InputArea*>(toggleArea.get());
   t->addChild(std::move(toggleArea));
 
   // Settings gear button (x = 312, y = 17, 26x26).
@@ -9052,13 +9070,13 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
     auto scanArea = ui::inputArea({.x = 860.0F, .y = 12.0F, .width = 92.0F, .height = 28.0F,
                                    .onClick = notchVoidClick([this]() {
                                      if (m_bluetooth != nullptr) {
-                                       if (m_bluetooth->state().discovering) {
-                                         m_bluetooth->stopDiscovery();
-                                       } else {
-                                         m_bluetooth->startDiscovery();
+                                       if (!m_bluetooth->state().powered) {
+                                         m_bluetooth->setPowered(true);
                                        }
+                                       m_bluetooth->startDiscovery();
                                      }
                                    })});
+    d.btScanArea = static_cast<InputArea*>(scanArea.get());
     t->addChild(std::move(scanArea));
   }
 

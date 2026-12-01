@@ -293,6 +293,7 @@ struct NotchDashboard {
   Node* btConnectedCard = nullptr;     // Left card: power controls + connected device telemetry
   Box* btPowerTrack = nullptr;         // Custom power toggle track box
   Box* btPowerThumb = nullptr;         // Custom power toggle thumb box
+  InputArea* btPowerToggleArea = nullptr; // Power toggle click hit-box
   Flex* btSettingsBtn = nullptr;       // Settings gear button (left card header)
   Label* btScanningStatus = nullptr;   // "Scanning..." status indicator (right card header)
   Input* btSearchInput = nullptr;      // Live search text input (right card header)
@@ -303,6 +304,7 @@ struct NotchDashboard {
   float btConnectedScrollY = 0.0F;     // Connected list scroll offset
   Node* btDevicesCard = nullptr;       // Right card: unified paired+available device list
   Flex* btScanBtn = nullptr;           // Scan pill button (right card header)
+  InputArea* btScanArea = nullptr;     // Scan pill click hit-box
   Node* btDevicesViewport = nullptr;   // Clipped viewport for unified device rows
   Node* btDevicesList = nullptr;       // Unified device rows container (inside viewport)
   Box* btDeviceSlots[3] = {nullptr, nullptr, nullptr};  // 3 fixed row slots (y = 0, 46, 92)
