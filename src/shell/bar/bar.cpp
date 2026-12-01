@@ -5952,11 +5952,6 @@ void Bar::updateNotchContent(BarInstance& instance) {
     for (const auto& dev : m_bluetooth->devices()) {
       allDevs.push_back(&dev);
     }
-    auto cmp = [](const BluetoothDeviceInfo* a, const BluetoothDeviceInfo* b) {
-      return (a->alias.empty() ? a->address : a->alias)
-             < (b->alias.empty() ? b->address : b->alias);
-    };
-    std::ranges::sort(allDevs, cmp);
 
     // Apply live search filter (by name or MAC address).
     std::vector<const BluetoothDeviceInfo*> filtered;
@@ -5970,15 +5965,30 @@ void Bar::updateNotchContent(BarInstance& instance) {
     }
 
     // Split into connected (left card) and unified paired+available (right card).
+    // Paired devices always sort first, then available/discovered devices.
     std::vector<const BluetoothDeviceInfo*> connected;
-    std::vector<const BluetoothDeviceInfo*> unified;
+    std::vector<const BluetoothDeviceInfo*> paired;
+    std::vector<const BluetoothDeviceInfo*> available;
     for (auto* dev : filtered) {
       if (dev->connected) {
         connected.push_back(dev);
+      } else if (dev->paired) {
+        paired.push_back(dev);
       } else {
-        unified.push_back(dev);
+        available.push_back(dev);
       }
     }
+    auto cmp = [](const BluetoothDeviceInfo* a, const BluetoothDeviceInfo* b) {
+      return (a->alias.empty() ? a->address : a->alias)
+             < (b->alias.empty() ? b->address : b->alias);
+    };
+    std::ranges::sort(connected, cmp);
+    std::ranges::sort(paired, cmp);
+    std::ranges::sort(available, cmp);
+    std::vector<const BluetoothDeviceInfo*> unified;
+    unified.reserve(paired.size() + available.size());
+    unified.insert(unified.end(), paired.begin(), paired.end());
+    unified.insert(unified.end(), available.begin(), available.end());
 
     // ---- Left Card: Connected Device Telemetry Rows ----
     if (d.btConnectedList != nullptr) {
