@@ -6075,15 +6075,14 @@ void Bar::updateNotchContent(BarInstance& instance) {
     // ---- Right Card: Unified Device List (3 fixed slots with smooth scroll) ----
     if (d.btDevicesList != nullptr) {
       const float rowStride = 46.0F;
-      const float viewportH = 140.0F;
+      // Pack devices contiguously into slots 0, 1, 2.
+      int visibleCount = std::min(3, static_cast<int>(unified.size()));
       const float maxScrollY = std::max(0.0f,
-          static_cast<float>(filtered.size()) * rowStride - viewportH);
+          static_cast<float>(unified.size() - static_cast<size_t>(visibleCount)) * rowStride);
       // Clamp scroll offset.
       if (d.btDevicesScrollY < 0.0F) d.btDevicesScrollY = 0.0F;
       if (d.btDevicesScrollY > maxScrollY) d.btDevicesScrollY = maxScrollY;
-
-      int scrollStartRow = static_cast<int>(d.btDevicesScrollY / rowStride);
-      float subPixelOffset = d.btDevicesScrollY - static_cast<float>(scrollStartRow) * rowStride;
+      float subPixelOffset = d.btDevicesScrollY;
 
       for (int i = 0; i < 3; ++i) {
         // Clear previous slot content.
@@ -6092,10 +6091,9 @@ void Bar::updateNotchContent(BarInstance& instance) {
         }
         d.btDeviceSlotContents[i].clear();
 
-        int deviceIndex = scrollStartRow + i;
         auto* slot = d.btDeviceSlots[i];
-        if (deviceIndex < static_cast<int>(unified.size())) {
-          auto* dev = unified[static_cast<size_t>(deviceIndex)];
+        if (i < visibleCount) {
+          auto* dev = unified[static_cast<size_t>(i)];
 
           slot->setPosition(12.0F, static_cast<float>(i) * rowStride - subPixelOffset);
           slot->setVisible(true);
@@ -6105,7 +6103,19 @@ void Bar::updateNotchContent(BarInstance& instance) {
           const float rowH = 40.0F;
 
           // Device-type glyph (x = 24 within slot, centered vertically).
-          auto icon = ui::glyph({.glyph = btDeviceGlyph(dev->kind),
+          const char* devGlyph = btDeviceGlyph(dev->kind);
+          // Override with headphones glyph for audio headset devices.
+          std::string devNameLower = dev->alias.empty() ? dev->address : dev->alias;
+          std::ranges::transform(devNameLower, devNameLower.begin(),
+              [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+          if (devNameLower.find("soundcore") != std::string::npos ||
+              devNameLower.find("buds") != std::string::npos ||
+              devNameLower.find("headphone") != std::string::npos ||
+              devNameLower.find("airpods") != std::string::npos ||
+              devNameLower.find("audio") != std::string::npos) {
+            devGlyph = "headphones";
+          }
+          auto icon = ui::glyph({.glyph = devGlyph,
                                   .glyphSize = 16.0F,
                                   .color = ColorSpec{.fixed = dev->paired ? kNotchText : kNotchTextMuted}});
           icon->setPosition(rowX + 12.0F, slotY + (rowH - 16.0F) * 0.5F);
@@ -8945,13 +8955,13 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
                                    })});
   t->addChild(std::move(toggleArea));
 
-  // Settings gear button (x = 312, y = 11, 26x26).
+  // Settings gear button (x = 312, y = 14, 26x26).
   {
     auto pill = makeHoverButton(instance, "settings", nullptr,
         []() { PanelManager::instance().togglePanel("control-center"); },
         26.0F, 13.0F);
     d.btSettingsBtn = pill.get();
-    d.btSettingsBtn->setPosition(312.0F, 11.0F);
+    d.btSettingsBtn->setPosition(312.0F, 14.0F);
     t->addChild(std::move(pill));
   }
 
@@ -8987,20 +8997,20 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
   searchPill->setPosition(460.0F, 12.0F);
   t->addChild(std::move(searchPill));
 
-  // Search magnifying-glass glyph (x = 472, y = 14).
+  // Search magnifying-glass glyph (x = 470, y = 7).
   auto searchGlyph = ui::glyph({.glyph = "magnifying-glass", .glyphSize = 14.0F,
                                  .color = ColorSpec{.fixed = kNotchTextMuted}});
-  searchGlyph->setPosition(472.0F, 14.0F);
+  searchGlyph->setPosition(470.0F, 7.0F);
   t->addChild(std::move(searchGlyph));
 
   d.btSearchInput = static_cast<Input*>(t->addChild(ui::input({
       .placeholder = "Search devices...",
       .fontSize = 12.0F,
       .frameVisible = false,
-      .width = 192.0F, .height = 28.0F,
+      .width = 192.0F, .height = 24.0F,
       .onChange = [this, &d](const std::string& value) { d.btSearchText = value; },
   })));
-  d.btSearchInput->setPosition(494.0F, 12.0F);
+  d.btSearchInput->setPosition(492.0F, 2.0F);
   d.btSearchInput->setValue(d.btSearchText);
 
   // "Scanning..." status label (x = 702, y = 18).
@@ -9017,15 +9027,15 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
     pill->setPosition(860.0F, 12.0F);
     t->addChild(std::move(pill));
 
-    auto scanGlyph = ui::glyph({.glyph = "refresh", .glyphSize = 13.0F,
+    auto scanGlyph = ui::glyph({.glyph = "refresh", .glyphSize = 14.0F,
                                  .color = ColorSpec{.fixed = kNotchText}});
-    scanGlyph->setPosition(872.0F, 14.0F);
+    scanGlyph->setPosition(876.0F, 7.0F);
     t->addChild(std::move(scanGlyph));
 
     auto scanLabel = static_cast<Label*>(t->addChild(ui::label({.text = "Scan",
                                                                    .fontSize = 13.0F,
                                                                    .color = ColorSpec{.fixed = kNotchText}})));
-    scanLabel->setPosition(890.0F, 17.0F);
+    scanLabel->setPosition(896.0F, 7.0F);
 
     auto scanArea = ui::inputArea({.x = 860.0F, .y = 12.0F, .width = 92.0F, .height = 28.0F,
                                    .onClick = notchVoidClick([this]() {
