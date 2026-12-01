@@ -9,6 +9,7 @@
 #include <limits>
 #include <string>
 #include <vector>
+#include <wayland-client-protocol.h>
 
 struct wl_array;
 struct wl_keyboard;
@@ -78,6 +79,24 @@ public:
   using LockKeysChangeCallback = std::function<void()>;
   using KeyboardLayoutChangeCallback = std::function<void()>;
 
+  // Wayland wl_data_device drag-and-drop events delivered to the surface a drag is dropped on.
+  enum class DataDeviceEvent : std::uint8_t { DragEnter, DragLeave, DragMotion, DragDrop };
+
+  struct DataDeviceEventInfo {
+    DataDeviceEvent type = DataDeviceEvent::DragEnter;
+    wl_surface* surface = nullptr;
+    wl_data_offer* offer = nullptr;
+    std::uint32_t serial = 0;
+    double sx = 0.0;
+    double sy = 0.0;
+  };
+
+  using DataDeviceEventCallback = std::function<void(const DataDeviceEventInfo&)>;
+
+  void setDataDeviceEventCallback(DataDeviceEventCallback callback);
+  void setDataDeviceManager(wl_data_device_manager* manager);
+  wl_data_device* dataDevice() const noexcept { return m_dataDevice; }
+
   void bind(wl_seat* seat);
   void setCursorShapeManager(wp_cursor_shape_manager_v1* manager);
   void setPointerEventCallback(PointerEventCallback callback);
@@ -120,6 +139,14 @@ public:
   static void handlePointerAxisDiscrete(void* data, wl_pointer* pointer, std::uint32_t axis, std::int32_t discrete);
   static void handlePointerAxisValue120(void* data, wl_pointer* pointer, std::uint32_t axis, std::int32_t value120);
   static void handlePointerFrame(void* data, wl_pointer* pointer);
+
+  // Data device (drag-and-drop) listener entrypoints
+  static void handleDataDeviceOffer(void* data, wl_data_device* device, wl_data_offer* id);
+  static void handleDataDeviceEnter(void* data, wl_data_device* device, std::uint32_t serial, wl_surface* surface, wl_fixed_t x, wl_fixed_t y, wl_data_offer* id);
+  static void handleDataDeviceLeave(void* data, wl_data_device* device);
+  static void handleDataDeviceMotion(void* data, wl_data_device* device, std::uint32_t time, wl_fixed_t x, wl_fixed_t y);
+  static void handleDataDeviceDrop(void* data, wl_data_device* device);
+  static void handleDataDeviceSelection(void* data, wl_data_device* device, wl_data_offer* id);
 
   // Touch listener entrypoints
   static void handleTouchDown(
@@ -204,6 +231,12 @@ private:
   wl_seat* m_seat = nullptr;
   std::uint32_t m_lastSerial = 0;
   InputSource m_lastInputSource = InputSource::None;
+
+  // Data device (drag-and-drop)
+  wl_data_device_manager* m_dataDeviceManager = nullptr;
+  wl_data_device* m_dataDevice = nullptr;
+  wl_data_offer* m_dragOffer = nullptr;
+  DataDeviceEventCallback m_dataDeviceEventCallback;
 
   // Keyboard
   wl_keyboard* m_keyboard = nullptr;

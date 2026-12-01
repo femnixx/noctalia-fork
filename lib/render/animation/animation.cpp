@@ -1,6 +1,7 @@
 #include "render/animation/animation.h"
 
 #include <algorithm>
+#include <cmath>
 
 float applyEasing(Easing easing, float t) {
   t = std::clamp(t, 0.0F, 1.0F);
@@ -40,6 +41,24 @@ float applyEasing(Easing easing, float t) {
     constexpr float c3 = c1 + 1.0F;
     const float f = t - 1.0F;
     return 1.0F + c3 * f * f * f + c1 * f * f;
+  }
+
+  case Easing::Spring: {
+    // Damped spring step response (stiffness k, damping ratio zeta), under-damped.
+    // x(t) = 1 - e^(-zeta*omega*t) * (cos(omega_d t) + (zeta / sqrt(1-zeta^2)) * sin(omega_d t))
+    // with omega = sqrt(k), omega_d = omega * sqrt(1-zeta^2). Overshoots slightly then
+    // settles, so values can briefly exceed [0,1] on either side of the target.
+    constexpr float stiffness = 170.0F;
+    constexpr float dampingRatio = 0.72F;
+    const float omega = std::sqrt(stiffness);
+    const float zetaSq = dampingRatio * dampingRatio;
+    const float radicand = std::max(0.0F, 1.0F - zetaSq);
+    const float omegaD = omega * std::sqrt(radicand);
+    const float decay = std::exp(-dampingRatio * omega * t);
+    const float oscillation = (omegaD > 0.0F)
+        ? std::cos(omegaD * t) + (dampingRatio / std::sqrt(radicand)) * std::sin(omegaD * t)
+        : 1.0F;
+    return 1.0F - decay * oscillation;
   }
   }
 

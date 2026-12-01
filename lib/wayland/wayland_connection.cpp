@@ -25,6 +25,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <utility>
+#include <wayland-client-protocol.h>
 
 namespace {
 
@@ -40,6 +41,7 @@ namespace {
   constexpr std::uint32_t kViewporterVersion = 1;
   constexpr std::uint32_t kOutputVersion = 4;
   constexpr std::uint32_t kTextInputManagerVersion = 2;
+  constexpr std::uint32_t kDataDeviceManagerVersion = 3;
 
   const wl_registry_listener kRegistryListener = {
       .global = &WaylandConnection::handleGlobal,
@@ -894,6 +896,8 @@ wl_seat* WaylandConnection::seat() const noexcept { return m_seatHandler.seat();
 
 wl_pointer* WaylandConnection::pointer() const noexcept { return m_seatHandler.pointer(); }
 
+wl_data_device_manager* WaylandConnection::dataDeviceManager() const noexcept { return m_dataDeviceManager; }
+
 wl_shm* WaylandConnection::shm() const noexcept { return m_shm; }
 
 wl_subcompositor* WaylandConnection::subcompositor() const noexcept { return m_subcompositor; }
@@ -1141,6 +1145,15 @@ void WaylandConnection::bindGlobal(
     return;
   }
 
+  if (interfaceName == wl_data_device_manager_interface.name) {
+    const auto bindVersion = std::min(version, kDataDeviceManagerVersion);
+    m_dataDeviceManager = static_cast<wl_data_device_manager*>(
+        wl_registry_bind(registry, name, &wl_data_device_manager_interface, bindVersion)
+    );
+    m_seatHandler.setDataDeviceManager(m_dataDeviceManager);
+    return;
+  }
+
   if (interfaceName == wl_output_interface.name) {
     const auto bindVersion = std::min(version, kOutputVersion);
     auto* output = static_cast<wl_output*>(wl_registry_bind(registry, name, &wl_output_interface, bindVersion));
@@ -1176,6 +1189,10 @@ void WaylandConnection::bindTextInputService() {
     return;
   }
   m_textInputService->bind(m_textInputManager, m_seat);
+}
+
+void WaylandConnection::setDataDeviceEventCallback(WaylandSeat::DataDeviceEventCallback callback) {
+  m_seatHandler.setDataDeviceEventCallback(std::move(callback));
 }
 
 void WaylandConnection::cleanup() {
@@ -1225,6 +1242,11 @@ void WaylandConnection::cleanup() {
   if (m_textInputManager != nullptr) {
     zwp_text_input_manager_v3_destroy(m_textInputManager);
     m_textInputManager = nullptr;
+  }
+
+  if (m_dataDeviceManager != nullptr) {
+    wl_data_device_manager_destroy(m_dataDeviceManager);
+    m_dataDeviceManager = nullptr;
   }
 
   if (m_cursorShapeManager != nullptr) {

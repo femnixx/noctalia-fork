@@ -36,6 +36,8 @@
 #include "pipewire/pipewire_service.h"
 #include "render/scene/input_area.h"
 #include "system/brightness_service.h"
+#include "system/app_identity.h"
+#include "system/desktop_entry.h"
 #include "system/weather_service.h"
 #include "time/time_format.h"
 #include "shell/panel/panel_manager.h"
@@ -47,6 +49,8 @@
 #include "ui/builders.h"
 #include "ui/palette.h"
 #include "ui/popup_parent.h"
+#include "cursor-shape-v1-client-protocol.h"
+#include "ui/controls/virtual_grid_view.h"
 #include "ui/controls/context_menu_popup.h"
 #include "ui/style.h"
 #include "ui/surface_shadow.h"
@@ -4098,6 +4102,248 @@ std::string shellQuote(const std::string& s) {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// Notes VirtualGridView tile (row) and adapter for smooth scrolling.
+// Mirrors the ClipboardListRow / ClipboardListAdapter pattern from clipboard_panel.cpp.
+// ---------------------------------------------------------------------------
+constexpr float kNotesRowHeight = 28.0F; // Thin compact row height
+constexpr float kNotesCardWidth = 952.0F;
+constexpr float kNotesCardHeight = 26.0F;
+constexpr float kNotesIconSize = 16.0F;
+constexpr float kNotesTitleFontSize = Style::fontSizeBody; // 14px, SemiBold
+constexpr float kNotesTimestampFontSize = Style::fontSizeCaption; // 13px
+constexpr std::size_t kNotesOverscanRows = 3;
+
+class NoteRow final : public InputArea {
+public:
+  std::function<void()> onCopy;
+  std::function<void()> onTrash;
+  std::function<void()> onToggle;
+
+  NoteRow(float scale) : m_scale(scale) {
+    setVisible(false);
+
+    // Card background: full-width compact row, 36px tall, 10px radius.
+    addChild(
+        ui::box({
+            .out = &m_card,
+            .fill = ColorSpec{.fixed = kNotchCard},
+            .border = ColorSpec{.fixed = kNotchHairline},
+            .borderWidth = 1.0F,
+            .radius = 10.0F * scale,
+        })
+    );
+
+    // Single-line note text label, vertically centered in the 36px row.
+    m_title = static_cast<Label*>(addChild(ui::label({
+        .out = &m_title,
+        .text = "",
+        .fontSize = 13.0F,
+        .fontWeight = FontWeight::Normal,
+        .color = ColorSpec{.fixed = kNotchText},
+        .maxWidth = 790.0F,
+        .maxLines = 1,
+        .ellipsize = TextEllipsize::End,
+        .configure = [](Label& label) { label.setHitTestVisible(false); },
+    })));
+
+    // Copy button (right side).
+    m_copyBtn = static_cast<Button*>(addChild(ui::button({
+        .out = &m_copyBtn,
+        .glyph = "copy",
+        .glyphSize = 14.0F,
+        .variant = ButtonVariant::Ghost,
+        .minWidth = 26.0F,
+        .minHeight = 26.0F,
+        .padding = 0.0F,
+        .radius = 6.0F,
+        .onClick = [this]() { if (onCopy) onCopy(); },
+    })));
+
+    // Trash button (right side).
+    m_trashBtn = static_cast<Button*>(addChild(ui::button({
+        .out = &m_trashBtn,
+        .glyph = "trash",
+        .glyphSize = 14.0F,
+        .variant = ButtonVariant::Ghost,
+        .minWidth = 26.0F,
+        .minHeight = 26.0F,
+        .padding = 0.0F,
+        .radius = 6.0F,
+        .onClick = [this]() { if (onTrash) onTrash(); },
+    })));
+
+    // Toggle track pill (right side).
+    addChild(
+        ui::box({
+            .out = &m_toggleTrack,
+            .fill = ColorSpec{.fixed = kNotchHairline},
+            .border = ColorSpec{.fixed = kNotchHairline},
+            .borderWidth = 1.0F,
+            .radius = 10.0F,
+            .width = 34.0F,
+            .height = 20.0F,
+        })
+    );
+
+    // Toggle thumb circle.
+    addChild(
+        ui::box({
+            .out = &m_toggleThumb,
+            .fill = ColorSpec{.fixed = kNotchText},
+            .radius = 7.0F,
+            .width = 14.0F,
+            .height = 14.0F,
+        })
+    );
+
+    // Toggle input area (clickable hit area for pin toggle).
+    m_toggleArea = static_cast<InputArea*>(addChild(ui::inputArea({
+        .width = 34.0F,
+        .height = 20.0F,
+        .participatesInLayout = false,
+        .onClick = [this](const InputArea::PointerData&) { if (onToggle) onToggle(); },
+    })));
+  }
+
+  void setOnCopy(std::function<void()> cb) { onCopy = std::move(cb); }
+  void setOnTrash(std::function<void()> cb) { onTrash = std::move(cb); }
+  void setOnToggle(std::function<void()> cb) { onToggle = std::move(cb); }
+
+  void bind(
+      Renderer& renderer,
+      const std::string& text,
+      const std::string& /*timestamp*/,
+      bool pinned,
+      float width,
+      float height,
+      std::size_t entryIndex
+  ) {
+    m_entryIndex = entryIndex;
+    m_pinned = pinned;
+    setVisible(true);
+    setEnabled(true);
+    setSize(width, height);
+
+    // Update card border for pinned state.
+    if (m_card != nullptr) {
+      m_card->setBorder(pinned ? kNotchAccent : kNotchHairline, pinned ? 2.0F : 1.0F);
+    }
+
+    // Update text content (single line only).
+    if (m_title != nullptr) m_title->setText(text);
+
+    // Update toggle track for pinned state.
+    if (m_toggleTrack != nullptr) {
+      m_toggleTrack->setFill(pinned ? ColorSpec{.fixed = rgbHex(0x5B9BFF)} : ColorSpec{.fixed = kNotchHairline});
+    }
+
+    // Update toggle thumb position for pinned state.
+    if (m_toggleThumb != nullptr) {
+      m_toggleThumb->setPosition(pinned ? 924.0F : 908.0F, 7.0F);
+    }
+
+    // Layout internal elements.
+    layout(renderer);
+  }
+
+private:
+  void doLayout(Renderer& renderer) override {
+    const float rowW = width();
+    const float rowH = height();
+    if (m_card != nullptr) {
+      m_card->setPosition(0.0F, 0.0F);
+      m_card->setSize(rowW, rowH);
+    }
+    if (m_title != nullptr) {
+      m_title->setPosition(14.0F, 8.0F);
+    }
+    if (m_copyBtn != nullptr) {
+      m_copyBtn->setPosition(840.0F, 1.0F);
+    }
+    if (m_trashBtn != nullptr) {
+      m_trashBtn->setPosition(872.0F, 1.0F);
+    }
+    if (m_toggleTrack != nullptr) {
+      m_toggleTrack->setPosition(906.0F, 4.0F);
+    }
+    if (m_toggleArea != nullptr) {
+      m_toggleArea->setPosition(906.0F, 4.0F);
+    }
+
+    InputArea::doLayout(renderer);
+  }
+
+  float m_scale = 1.0F;
+  std::size_t m_entryIndex = static_cast<std::size_t>(-1);
+  bool m_pinned = false;
+  Box* m_card = nullptr;
+  Label* m_title = nullptr;
+  Button* m_copyBtn = nullptr;
+  Button* m_trashBtn = nullptr;
+  Box* m_toggleTrack = nullptr;
+  Box* m_toggleThumb = nullptr;
+  InputArea* m_toggleArea = nullptr;
+};
+
+class NotesListAdapter final : public VirtualGridAdapter {
+public:
+  NotesListAdapter(
+      float scale,
+      const std::vector<std::pair<std::string, std::string>>* entries,
+      const std::vector<bool>* pinned,
+      std::function<void(std::size_t)> onCopy,
+      std::function<void(std::size_t)> onTrash,
+      std::function<void(std::size_t)> onToggle
+  )
+      : m_scale(scale),
+        m_entries(entries),
+        m_pinned(pinned),
+        m_onCopy(std::move(onCopy)),
+        m_onTrash(std::move(onTrash)),
+        m_onToggle(std::move(onToggle)) {}
+
+  void setRenderer(Renderer* renderer) { m_renderer = renderer; }
+
+  std::size_t itemCount() const override { return m_entries ? m_entries->size() : 0; }
+
+  [[nodiscard]] std::unique_ptr<Node> createTile() override {
+    return std::make_unique<NoteRow>(m_scale);
+  }
+
+  void bindTile(Node& tile, std::size_t index, bool /*selected*/, bool /*hovered*/) override {
+    if (m_renderer == nullptr || m_entries == nullptr || m_pinned == nullptr || index >= m_entries->size()) {
+      return;
+    }
+    auto* row = static_cast<NoteRow*>(&tile);
+    const auto& [text, timestamp] = (*m_entries)[index];
+    const bool pinned = index < m_pinned->size() && (*m_pinned)[index];
+    row->bind(*m_renderer, text, timestamp, pinned, kNotesCardWidth, kNotesRowHeight, index);
+
+    // Wire up callbacks capturing this row's entry index.
+    row->setOnCopy([this, index]() { if (m_onCopy) m_onCopy(index); });
+    row->setOnTrash([this, index]() { if (m_onTrash) m_onTrash(index); });
+    row->setOnToggle([this, index]() { if (m_onToggle) m_onToggle(index); });
+  }
+
+  void setTileVisible(Node& tile, bool visible) override {
+    tile.setVisible(visible);
+  }
+
+  void releaseTile(Node& /*tile*/, Renderer& /*renderer*/) override {
+    // No per-tile resources to release.
+  }
+
+private:
+  float m_scale = 1.0F;
+  const std::vector<std::pair<std::string, std::string>>* m_entries = nullptr;
+  const std::vector<bool>* m_pinned = nullptr;
+  Renderer* m_renderer = nullptr;
+  std::function<void(std::size_t)> m_onCopy;
+  std::function<void(std::size_t)> m_onTrash;
+  std::function<void(std::size_t)> m_onToggle;
+};
+
 } // namespace
 
 void Bar::buildNotchDashboard(BarInstance& instance) {
@@ -4430,9 +4676,18 @@ void Bar::layoutNotchDashboard(BarInstance& instance, Renderer& renderer, float 
   }
   // Notes tab: lay out the quick-note input so its InputArea has non-zero hit bounds,
   // and auto-focus it when the Notes tab is active so typing works immediately.
+  // Also lay out the notes list container and VirtualGridView so notes render correctly.
   if (d.notesQuickInput != nullptr && instance.notchActiveTab == 5) {
-    d.notesQuickInput->setSize(920.0F, d.notesQuickInput->height());
+    d.notesQuickInput->setSize(924.0F, d.notesQuickInput->height());
     d.notesQuickInput->layout(renderer);
+    if (d.notesListContainer != nullptr) {
+      d.notesListContainer->setPosition(16.0F, 44.0F);
+      d.notesListContainer->setSize(952.0F, 160.0F);
+      d.notesListContainer->layout(renderer);
+    }
+    if (d.notesGrid != nullptr) {
+      d.notesGrid->layout(renderer);
+    }
     // Ensure the layer surface commits with keyboard interactivity OnDemand so Niri
     // routes wl_keyboard events to this surface (setKeyboardInteractivity commits internally).
     instance.surface->setKeyboardInteractivity(LayerShellKeyboard::OnDemand);
@@ -4451,17 +4706,13 @@ void Bar::layoutNotchDashboard(BarInstance& instance, Renderer& renderer, float 
     d.musicVolume->setSize(396.0F, d.musicVolume->height());
     d.musicVolume->layout(renderer);
   }
-  // Ensure Sound tab master sliders render at full width immediately on tab switch.
+  // Ensure Sound tab master slider renders at full width immediately on tab switch.
   if (instance.notchActiveTab == 8) {
     if (d.soundMasterVolume != nullptr) {
-      d.soundMasterVolume->setSize(194.0F, d.soundMasterVolume->height());
+      d.soundMasterVolume->setSize(456.0F, d.soundMasterVolume->height());
       d.soundMasterVolume->layout(renderer);
     }
-    if (d.soundMicVolume != nullptr) {
-      d.soundMicVolume->setSize(194.0F, d.soundMicVolume->height());
-      d.soundMicVolume->layout(renderer);
-    }
-    // Lay out per-app stream sliders and mute buttons so hit-boxes are non-zero.
+    // Lay out per-app stream rows and mute buttons so hit-boxes are non-zero.
     for (auto* row : d.soundStreamRows) {
       row->layout(renderer);
     }
@@ -4469,36 +4720,28 @@ void Bar::layoutNotchDashboard(BarInstance& instance, Renderer& renderer, float 
     // Hard-align every Sound top-strip element to the same horizontal row (center y = 22)
     // after any layout() pass that might override build-time setPosition values.
     if (d.soundMasterMuteBtn != nullptr) {
-      d.soundMasterMuteBtn->setPosition(208.0F, 6.0F);
+      d.soundMasterMuteBtn->setPosition(318.0F, 6.0F);
       d.soundMasterMuteBtn->layout(renderer);
     }
     if (d.soundMicMuteBtn != nullptr) {
-      d.soundMicMuteBtn->setPosition(690.0F, 6.0F);
+      d.soundMicMuteBtn->setPosition(876.0F, 6.0F);
       d.soundMicMuteBtn->layout(renderer);
     }
-    if (d.soundMasterVolume != nullptr) {
-      d.soundMasterVolume->setPosition(246.0F, 12.0F);
+    if (d.soundSettingsBtn != nullptr) {
+      d.soundSettingsBtn->setPosition(916.0F, 6.0F);
+      d.soundSettingsBtn->layout(renderer);
     }
-    if (d.soundMicVolume != nullptr) {
-      d.soundMicVolume->setPosition(728.0F, 12.0F);
+    if (d.soundMasterVolume != nullptr) {
+      d.soundMasterVolume->setPosition(358.0F, 12.0F);
     }
     if (d.soundMasterPct != nullptr) {
-      d.soundMasterPct->setPosition(444.0F, 14.0F);
-    }
-    if (d.soundMicPct != nullptr) {
-      d.soundMicPct->setPosition(926.0F, 14.0F);
+      d.soundMasterPct->setPosition(822.0F, 14.0F);
     }
     if (d.soundSinkName != nullptr) {
       d.soundSinkName->setPosition(24.0F, (36.0F - d.soundSinkName->height()) * 0.5F);
     }
-    if (d.soundSourceName != nullptr) {
-      d.soundSourceName->setPosition(506.0F, (36.0F - d.soundSourceName->height()) * 0.5F);
-    }
     if (d.soundSinkChevronGlyph != nullptr) {
-      d.soundSinkChevronGlyph->setPosition(162.0F, 15.0F);
-    }
-    if (d.soundSourceChevronGlyph != nullptr) {
-      d.soundSourceChevronGlyph->setPosition(644.0F, 15.0F);
+      d.soundSinkChevronGlyph->setPosition(286.0F, 11.0F);
     }
   }
   // Lay out calendar month navigation arrows so their click hit-boxes are non-zero.
@@ -5192,8 +5435,12 @@ void Bar::updateNotchContent(BarInstance& instance) {
     updateNotchShelf(instance);
   }
 
-  // Tab 5 — Notes: load notes.json, render scrollable note cards.
-  if (activeTab == 5 && d.notesQuickInput != nullptr && d.notesListContainer != nullptr) {
+  // Tab 5 — Notes: load notes.json, render via VirtualGridView for smooth scrolling.
+  if (activeTab == 5 && d.notesQuickInput != nullptr && d.notesGrid != nullptr && d.notesAdapter != nullptr) {
+    if (d.notesListContainer != nullptr) {
+      d.notesListContainer->setPosition(16.0F, 44.0F);
+      d.notesListContainer->setSize(952.0F, 160.0F);
+    }
     const std::filesystem::path notesJsonPath = m_shelfDir.parent_path() / "notes.json";
 
     // Load notes from notes.json.
@@ -5269,328 +5516,25 @@ void Bar::updateNotchContent(BarInstance& instance) {
       d.notesSnapshotHash = newHash;
       d.notesEntries = std::move(loadedNotes);
       d.notesPinned = std::move(loadedPinned);
-    }
 
-    // Clamp smooth scroll offset (always, even when content unchanged).
-    const float contentH = static_cast<float>(d.notesEntries.size()) * 48.0F;
-    const float viewportH = 146.0F;
-    const float maxScrollY = std::max(0.0F, contentH - viewportH);
-    if (d.notesScrollY < 0.0F) d.notesScrollY = 0.0F;
-    if (d.notesScrollY > maxScrollY) d.notesScrollY = maxScrollY;
-
-    // Ensure exactly 4 fixed note slots exist.
-    while (d.noteSlots.size() < 4) {
-      d.noteSlots.emplace_back();
-    }
-
-    // Render visible entries into the 4 fixed slots (y = row*48 - notesScrollY).
-    const float cardH = 42.0F;
-    const float cardW = 952.0F;
-    int visibleRow = 0;
-    for (std::size_t i = static_cast<size_t>(d.notesScrollY / 48.0F);
-         i < d.notesEntries.size() && visibleRow < 4; ++i, ++visibleRow) {
-      const auto& [noteText, noteTs] = d.notesEntries[i];
-      const bool pinned = i < d.notesPinned.size() && d.notesPinned[i];
-      const float y = static_cast<float>(i) * 48.0F - d.notesScrollY;
-
-      auto& slot = d.noteSlots[visibleRow];
-
-      // Create slot sub-elements lazily on first content change.
-      if (contentChanged || slot.card == nullptr) {
-        if (slot.card == nullptr) {
-          auto card = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
-                               .border = pinned ? ColorSpec{.fixed = kNotchAccent} : ColorSpec{.fixed = kNotchHairline},
-                               .borderWidth = pinned ? 2.0F : 1.0F,
-                               .radius = 10.0F, .width = cardW, .height = cardH});
-          card->setPosition(0.0F, 0.0F);
-          slot.card = static_cast<Box*>(d.notesListContainer->addChild(std::move(card)));
-
-          auto icon = ui::glyph({.glyph = "file-text", .glyphSize = 16.0F,
-                                 .color = pinned ? ColorSpec{.fixed = kNotchAccent} : ColorSpec{.fixed = kNotchTextMuted}});
-          icon->setPosition(12.0F, 14.0F);
-          slot.icon = static_cast<Glyph*>(d.notesListContainer->addChild(std::move(icon)));
-
-          auto textLbl = ui::label({.text = "", .fontSize = 13.0F,
-                                    .fontWeight = FontWeight::Bold,
-                                    .color = ColorSpec{.fixed = kNotchText},
-                                    .maxWidth = 760.0F, .maxLines = 1,
-                                    .ellipsize = TextEllipsize::End});
-          textLbl->setPosition(38.0F, 7.0F);
-          slot.title = static_cast<Label*>(d.notesListContainer->addChild(std::move(textLbl)));
-
-          auto tsLbl = ui::label({.text = "", .fontSize = 11.0F,
-                                  .color = ColorSpec{.fixed = kNotchTextMuted}});
-          tsLbl->setPosition(38.0F, 25.0F);
-          slot.timestamp = static_cast<Label*>(d.notesListContainer->addChild(std::move(tsLbl)));
-
-          auto copyBtn = this->makeHoverButton(instance, "copy", nullptr,
-                                               [this, &slot]() {
-                                                 if (m_clipboard != nullptr &&
-                                                     slot.title != nullptr) {
-                                                   m_clipboard->copyText(slot.title->text());
-                                                 }
-                                               },
-                                               26.0F, 26.0F);
-          copyBtn->setPosition(842.0F, 9.0F);
-          slot.copyBtn = copyBtn.get();
-          d.notesListContainer->addChild(std::move(copyBtn));
-
-          auto trashBtn = this->makeHoverButton(instance, "trash", nullptr,
-                                                [this, &slot, &d]() {
-                                                  if (slot.title != nullptr) {
-                                                    std::filesystem::path trashNotesPath =
-                                                        m_shelfDir.parent_path() / "notes.json";
-                                                    std::string noteText = slot.title->text();
-                                                    std::vector<std::pair<std::string, std::string>> notes;
-                                                    {
-                                                      std::ifstream ifs(trashNotesPath);
-                                                      if (ifs) {
-                                                        std::string content(
-                                                            (std::istreambuf_iterator<char>(ifs)),
-                                                            std::istreambuf_iterator<char>());
-                                                        std::size_t pos = 0;
-                                                        while ((pos = content.find("\"text\"", pos)) != 
-                                                               std::string::npos) {
-                                                          std::size_t colon = content.find(':', pos);
-                                                          std::size_t q1 = content.find('"', colon + 1);
-                                                          std::size_t q2 = content.find('"', q1 + 1);
-                                                          if (q1 != std::string::npos &&
-                                                              q2 != std::string::npos) {
-                                                            std::string nt =
-                                                                content.substr(q1 + 1, q2 - q1 - 1);
-                                                            std::string nts;
-                                                            std::size_t tsPos =
-                                                                content.find("\"timestamp\"", q2);
-                                                            if (tsPos != std::string::npos) {
-                                                              std::size_t tcolon =
-                                                                  content.find(':', tsPos);
-                                                              std::size_t tq1 =
-                                                                  content.find('"', tcolon + 1);
-                                                              std::size_t tq2 =
-                                                                  content.find('"', tq1 + 1);
-                                                              if (tq1 != std::string::npos &&
-                                                                  tq2 != std::string::npos) {
-                                                                nts =
-                                                                    content.substr(tq1 + 1,
-                                                                                 tq2 - tq1 - 1);
-                                                              }
-                                                            }
-                                                            if (nt != noteText) {
-                                                              notes.emplace_back(
-                                                                  std::move(nt),
-                                                                  std::move(nts));
-                                                            }
-                                                          }
-                                                          pos = q2 + 1;
-                                                        }
-                                                      }
-                                                    }
-                                                    std::ofstream ofs(trashNotesPath);
-                                                    if (ofs) {
-                                                      ofs << "[\n";
-                                                      for (std::size_t j = 0;
-                                                           j < notes.size(); ++j) {
-                                                        ofs << "  {\"text\": \""
-                                                            << notes[j].first << "\", \"timestamp\": \""
-                                                            << notes[j].second << "\"}";
-                                                        if (j + 1 < notes.size()) {
-                                                          ofs << ",";
-                                                        }
-                                                        ofs << "\n";
-                                                      }
-                                                      ofs << "]\n";
-                                                      d.notesSnapshotHash = "0";
-                                                    }
-                                                  }
-                                                },
-                                               26.0F, 26.0F);
-          trashBtn->setPosition(874.0F, 9.0F);
-          slot.trashBtn = trashBtn.get();
-          d.notesListContainer->addChild(std::move(trashBtn));
-
-          auto togglePill = ui::box({.fill = pinned ? ColorSpec{.fixed = kNotchAccent} : ColorSpec{.fixed = kNotchPill},
-                                     .border = ColorSpec{.fixed = kNotchHairline},
-                                     .borderWidth = 1.0F, .radius = 10.0F,
-                                     .width = 36.0F, .height = 20.0F});
-          togglePill->setPosition(906.0F, 12.0F);
-          slot.togglePill = static_cast<Box*>(d.notesListContainer->addChild(std::move(togglePill)));
-
-          auto toggleArea = ui::inputArea({.x = 906.0F, .y = 12.0F, .width = 36.0F,
-                                           .height = 20.0F,
-                                           .participatesInLayout = false,
-                                           .onClick = [this, &slot, &d](const InputArea::PointerData&) {
-                                             if (slot.title != nullptr) {
-                                               std::filesystem::path toggleNotesPath =
-                                                   m_shelfDir.parent_path() / "notes.json";
-                                               std::string noteText = slot.title->text();
-                                               std::vector<std::pair<std::string, std::string>> notes;
-                                               std::vector<bool> notesPinned2;
-                                               {
-                                                 std::ifstream ifs(toggleNotesPath);
-                                                 if (ifs) {
-                                                   std::string content(
-                                                       (std::istreambuf_iterator<char>(ifs)),
-                                                       std::istreambuf_iterator<char>());
-                                                   std::size_t pos = 0;
-                                                   while ((pos = content.find("\"text\"", pos)) != 
-                                                          std::string::npos) {
-                                                     std::size_t colon = content.find(':', pos);
-                                                     std::size_t q1 = content.find('"', colon + 1);
-                                                     std::size_t q2 = content.find('"', q1 + 1);
-                                                     if (q1 != std::string::npos &&
-                                                         q2 != std::string::npos) {
-                                                       std::string nt =
-                                                           content.substr(q1 + 1, q2 - q1 - 1);
-                                                       std::string nts;
-                                                       std::size_t tsPos =
-                                                           content.find("\"timestamp\"", q2);
-                                                       if (tsPos != std::string::npos) {
-                                                         std::size_t tcolon =
-                                                               content.find(':', tsPos);
-                                                         std::size_t tq1 =
-                                                               content.find('"', tcolon + 1);
-                                                         std::size_t tq2 =
-                                                               content.find('"', tq1 + 1);
-                                                         if (tq1 != std::string::npos &&
-                                                             tq2 != std::string::npos) {
-                                                           nts =
-                                                               content.substr(tq1 + 1,
-                                                                              tq2 - tq1 - 1);
-                                                         }
-                                                       }
-                                                       bool np = false;
-                                                       std::size_t pPos =
-                                                           content.find("\"pinned\"", q2);
-                                                       if (pPos != std::string::npos &&
-                                                             pPos <
-                                                               content.find("\"text\"", q2 + 1)) {
-                                                         std::size_t pcolon =
-                                                               content.find(':', pPos);
-                                                         std::size_t pval =
-                                                               content.find_first_not_of(
-                                                                   " \t\n\r", pcolon + 1);
-                                                         if (pval != std::string::npos &&
-                                                             content[pval] == 't') {
-                                                           np = true;
-                                                         }
-                                                       }
-                                                       notes.emplace_back(std::move(nt),
-                                                                          std::move(nts));
-                                                       notesPinned2.push_back(np);
-                                                     }
-                                                     pos = q2 + 1;
-                                                   }
-                                                 }
-                                               }
-                                               // Toggle this note's pinned state by matching text+timestamp.
-                                               for (std::size_t j = 0;
-                                                    j < d.notesEntries.size(); ++j) {
-                                                 if (d.notesEntries[j].first == noteText &&
-                                                     d.notesEntries[j].second == 
-                                                        slot.timestamp->text()) {
-                                                   if (j < notesPinned2.size()) {
-                                                     notesPinned2[j] = !notesPinned2[j];
-                                                   }
-                                                   break;
-                                                 }
-                                               }
-                                               std::ofstream ofs(toggleNotesPath);
-                                               if (ofs) {
-                                                 ofs << "[\n";
-                                                 for (std::size_t j = 0;
-                                                      j < notes.size(); ++j) {
-                                                   ofs << "  {\"text\": \""
-                                                         << notes[j].first << "\", \"timestamp\": \""
-                                                         << notes[j].second << "\"}";
-                                                   if (j + 1 < notes.size()) {
-                                                     ofs << ",";
-                                                   }
-                                                   ofs << "\n";
-                                                 }
-                                                 ofs << "]\n";
-                                               }
-                                               d.notesSnapshotHash = "0";
-                                             }
-                                           }});
-          d.notesListContainer->addChild(std::move(toggleArea));
-          slot.toggleArea = toggleArea.get();
-        }
-
-        // Update slot content for this entry.
-        if (slot.title != nullptr) slot.title->setText(noteText);
-        if (slot.timestamp != nullptr) slot.timestamp->setText(noteTs);
-        if (slot.icon != nullptr) {
-          slot.icon->setColor(pinned ? ColorSpec{.fixed = kNotchAccent} : ColorSpec{.fixed = kNotchTextMuted});
-        }
-        if (slot.card != nullptr) {
-          slot.card->setBorder(pinned ? kNotchAccent : kNotchHairline,
-                               pinned ? 2.0F : 1.0F);
-        }
-        if (slot.togglePill != nullptr) {
-          slot.togglePill->setFill(pinned ? ColorSpec{.fixed = kNotchAccent} : ColorSpec{.fixed = kNotchPill});
-        }
+      // Update adapter with new data and notify grid.
+      if (auto* adapter = static_cast<NotesListAdapter*>(d.notesAdapter)) {
+        adapter->setRenderer(&instance.surface->renderTarget().renderer());
       }
-
-      // Position this slot.
-      slot.card->setPosition(0.0F, y);
-      slot.icon->setPosition(12.0F, y + 14.0F);
-      slot.title->setPosition(38.0F, y + 7.0F);
-      slot.timestamp->setPosition(38.0F, y + 25.0F);
-      slot.copyBtn->setPosition(842.0F, y + 9.0F);
-      slot.trashBtn->setPosition(874.0F, y + 9.0F);
-      slot.togglePill->setPosition(906.0F, y + 12.0F);
-      slot.toggleArea->setPosition(906.0F, y + 12.0F);
-      slot.card->setVisible(true);
-      slot.icon->setVisible(true);
-      slot.title->setVisible(true);
-      slot.timestamp->setVisible(true);
-      slot.copyBtn->setVisible(true);
-      slot.trashBtn->setVisible(true);
-      slot.togglePill->setVisible(true);
-      slot.toggleArea->setVisible(true);
-    }
-
-    // Hide any unused slots.
-    for (int r = visibleRow; r < 4; ++r) {
-      auto& slot = d.noteSlots[r];
-      if (slot.card != nullptr) {
-        slot.card->setVisible(false);
-        slot.icon->setVisible(false);
-        slot.title->setVisible(false);
-        slot.timestamp->setVisible(false);
-        slot.copyBtn->setVisible(false);
-        slot.trashBtn->setVisible(false);
-        slot.togglePill->setVisible(false);
-        slot.toggleArea->setVisible(false);
-      }
-    }
-
-    // Slim right scrollbar thumb (tab-relative x = 974) when more than 3 notes fit.
-    if (d.notesScrollbarThumb != nullptr) {
-      auto removed = d.tabs[5]->removeChild(d.notesScrollbarThumb);
-      (void)removed;
-      d.notesScrollbarThumb = nullptr;
-    }
-    if (d.notesEntries.size() > 3 && maxScrollY > 0.0F) {
-      const float thumbH = std::max(20.0F, viewportH * (viewportH / contentH));
-      const float scrollFrac = d.notesScrollY / maxScrollY;
-      const float thumbY = 52.0F + scrollFrac * (viewportH - thumbH);
-      auto thumb = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x3A3A3F)},
-                            .radius = 2.0F, .width = 4.0F, .height = thumbH});
-      thumb->setPosition(974.0F, thumbY);
-      d.notesScrollbarThumb = static_cast<Box*>(d.tabs[5]->addChild(std::move(thumb)));
+      d.notesGrid->notifyDataChanged();
     }
 
     // Show/hide empty state when no notes.
-    if (d.notesEmptyLabel == nullptr) {
-      auto emptyLbl = ui::label({.text = "No notes yet. Jot something down above.",
-                                 .fontSize = 13.0F, .color = ColorSpec{.fixed = kNotchTextMuted}});
-      emptyLbl->setPosition(952.0F * 0.5F - 110.0F, 146.0F * 0.5F - 6.5F);
-      d.notesEmptyLabel = static_cast<Label*>(
-          d.notesListContainer->addChild(std::move(emptyLbl)));
+    if (d.notesEmptyLabel != nullptr) {
+      d.notesEmptyLabel->setVisible(d.notesEntries.empty());
+      d.notesEmptyLabel->setParticipatesInLayout(d.notesEntries.empty());
     }
-    d.notesEmptyLabel->setVisible(d.notesEntries.empty());
 
+    // Ensure grid is visible when there are notes, hidden when empty.
+    if (d.notesGrid != nullptr) {
+      d.notesGrid->setVisible(!d.notesEntries.empty());
+      d.notesGrid->setParticipatesInLayout(!d.notesEntries.empty());
+    }
   }
 
   // Tab 6 — Calendar: live month label + reminder list for selected date.
@@ -5781,25 +5725,14 @@ void Bar::updateNotchContent(BarInstance& instance) {
         d.soundMasterMuteGlyph->setGlyph(sink->muted ? "volume-off" : "volume");
       }
       if (d.soundMasterPct != nullptr) {
-        d.soundMasterPct->setText(std::format("{:.0f}%", sink->volume * 100.0));
+        d.soundMasterPct->setText(std::format("{:.0f}", sink->volume * 100.0));
       }
       if (d.soundSinkName != nullptr) {
         d.soundSinkName->setText(audioDeviceLabel(*sink));
       }
     }
-    if (source != nullptr) {
-      if (d.soundMicVolume != nullptr && !d.soundMicVolume->dragging()) {
-        d.soundMicVolume->setValue(std::clamp(source->volume, 0.0f, 1.0f));
-      }
-      if (d.soundMicMuteGlyph != nullptr) {
-        d.soundMicMuteGlyph->setGlyph(source->muted ? "microphone-off" : "microphone");
-      }
-      if (d.soundMicPct != nullptr) {
-        d.soundMicPct->setText(std::format("{:.0f}%", source->volume * 100.0));
-      }
-      if (d.soundSourceName != nullptr) {
-        d.soundSourceName->setText(audioDeviceLabel(*source));
-      }
+    if (source != nullptr && d.soundMicMuteGlyph != nullptr) {
+      d.soundMicMuteGlyph->setGlyph(source->muted ? "microphone-off" : "microphone");
     }
   }
 
@@ -5838,6 +5771,17 @@ void Bar::updateNotchContent(BarInstance& instance) {
     }
 
     if (newHash != d.soundStreamSnapshotHash) {
+      // Do not tear down slider widgets mid-drag: rebuilding destroys drag capture.
+      bool anyDragging = false;
+      for (auto* slider : d.soundStreamSliders) {
+        if (slider != nullptr && slider->dragging()) {
+          anyDragging = true;
+          break;
+        }
+      }
+      if (anyDragging) {
+        return;
+      }
       d.soundStreamSnapshotHash = newHash;
 
       // Show/hide empty-state label based on whether streams exist.
@@ -5845,20 +5789,20 @@ void Bar::updateNotchContent(BarInstance& instance) {
         d.soundEmptyLabel->setVisible(allStreams.empty());
       }
 
-      // Clear old rows.
+      // Clear old rows (children owned by the cards go away with them).
       for (auto* row : d.soundStreamRows) {
         d.soundStreamList->removeChild(row);
       }
       d.soundStreamRows.clear();
 
-      const float rowY0 = 48.0F;
-      const float rowH = 44.0F;
-      const float rowPitch = 50.0F;
-      const float rowX = 16.0F;
+      const float rowY0 = 0.0F;
+      const float rowH = 42.0F;
+      const float rowStride = 52.0F;
+      const float rowX = 0.0F;
       const float rowW = 952.0F;
       const int maxVisible = 3;
 
-      Renderer& appRenderer = instance.surface->renderTarget().renderer();
+      d.soundStreamSliders.clear();
 
       int visibleStart = d.soundStreamScrollIndex;
       int visibleEnd = std::min(static_cast<int>(allStreams.size()), visibleStart + maxVisible);
@@ -5867,70 +5811,67 @@ void Bar::updateNotchContent(BarInstance& instance) {
         auto emptyLbl = ui::label({.text = "No active audio applications",
                                    .fontSize = 13.0F,
                                    .color = ColorSpec{.fixed = rgbHex(0x8E8E93)}});
-        emptyLbl->measure(appRenderer);
+        emptyLbl->measure(renderer);
         emptyLbl->setPosition((kNotchContentW - emptyLbl->width()) * 0.5F,
-                              rowY0 + (maxVisible * static_cast<int>(rowPitch) - emptyLbl->height()) * 0.5F);
+                              rowY0 + (maxVisible * static_cast<int>(rowStride) - emptyLbl->height()) * 0.5F);
         d.soundStreamList->addChild(std::move(emptyLbl));
       } else {
         for (int i = visibleStart; i < visibleEnd; ++i) {
           const auto& e = allStreams[static_cast<std::size_t>(i)];
-          const float absY = rowY0 + static_cast<float>(i - visibleStart) * rowPitch;
+          const float absY = rowY0 + static_cast<float>(i - visibleStart) * rowStride - d.soundAppsScrollY;
           const bool isRec = e.isRecording;
           const AudioNode& s = *e.node;
 
           auto card = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x141416)},
-                              .border = ColorSpec{.fixed = rgbHex(0x2B2B2F)}, .borderWidth = 1.0F,
-                              .radius = 10.0F, .width = rowW, .height = rowH});
+                               .border = ColorSpec{.fixed = rgbHex(0x2B2B2F)}, .borderWidth = 1.0F,
+                               .radius = 10.0F, .width = rowW, .height = rowH});
           card->setPosition(rowX, absY);
           auto* cardPtr = static_cast<Box*>(d.soundStreamList->addChild(std::move(card)));
           d.soundStreamRows.push_back(cardPtr);
 
-          // App icon: resolve via icon theme, trying specific app names then fallbacks.
+          // Real app icon: resolve via PipeWire icon name, then DesktopEntries .desktop
+          // icon lookup via IconTheme, falling back to the generic "apps" glyph.
           std::string iconPath;
           if (!s.iconName.empty()) {
             iconPath = instance.iconResolver.resolve(s.iconName, 24);
           }
-          // Try app-specific icon names before generic fallbacks.
-          if (iconPath.empty() && !s.applicationName.empty()) {
-            std::string appLower = s.applicationName;
-            std::ranges::transform(appLower, appLower.begin(), [](unsigned char c) { return std::tolower(c); });
-            // Try the app name directly (e.g., "waterfox", "firefox", "spotify").
-            iconPath = instance.iconResolver.resolve(appLower, 24);
-            // Browser fallback: "world" for web browsers.
-            if (iconPath.empty()) {
-              static const std::vector<std::string> kBrowserApps = {"waterfox", "firefox", "chromium",
-                                                                     "google-chrome", "brave", "opera"};
-              static const std::vector<std::string> kBrowserIcons = {"world", "world", "chromium-browser",
-                                                                      "google-chrome", "brave", "opera"};
-              for (std::size_t bi = 0; bi < kBrowserApps.size(); ++bi) {
-                if (appLower == kBrowserApps[bi]) {
-                  iconPath = instance.iconResolver.resolve(kBrowserIcons[bi], 24);
-                  break;
-                }
+          if (iconPath.empty()) {
+            const auto& entries = desktopEntries();
+            std::string appKey;
+            if (!s.applicationBinary.empty()) {
+              appKey = s.applicationBinary;
+              std::ranges::transform(appKey, appKey.begin(), [](unsigned char c) { return std::tolower(c); });
+            } else if (!s.applicationName.empty()) {
+              appKey = s.applicationName;
+              std::ranges::transform(appKey, appKey.begin(), [](unsigned char c) { return std::tolower(c); });
+            }
+            if (!appKey.empty()) {
+              if (auto entry = app_identity::findDesktopEntry(appKey, entries); entry.has_value() && !entry->icon.empty()) {
+                iconPath = instance.iconResolver.resolve(entry->icon, 24);
               }
             }
           }
           if (iconPath.empty()) {
             auto iconGlyph = ui::glyph({.glyph = "apps", .glyphSize = 16.0F,
                                          .color = ColorSpec{.fixed = kNotchTextMuted}});
-            iconGlyph->setPosition(rowX + 14.0F, absY + 14.0F);
-            d.soundStreamList->addChild(std::move(iconGlyph));
+            iconGlyph->setPosition(14.0F, 9.0F);
+            cardPtr->addChild(std::move(iconGlyph));
           } else {
             auto iconImg = ui::image({.fit = ImageFit::Cover, .radius = 6.0F,
                                       .width = 24.0F, .height = 24.0F});
-            iconImg->setPosition(rowX + 14.0F, absY + 10.0F);
-            iconImg->setSourceFile(appRenderer, iconPath, 24, true);
-            d.soundStreamList->addChild(std::move(iconImg));
+            iconImg->setPosition(14.0F, 9.0F);
+            iconImg->setSourceFile(renderer, iconPath, 24, true);
+            cardPtr->addChild(std::move(iconImg));
           }
 
           // App name (bold, white, ellipsized, vertically centered).
           auto nameLbl = ui::label({.text = s.applicationName.empty() ? s.name : s.applicationName,
                                      .fontSize = 13.0F, .fontWeight = FontWeight::Bold,
                                      .color = ColorSpec{.fixed = kNotchText},
-                                     .maxWidth = 175.0F, .maxLines = 1,
+                                     .maxWidth = 178.0F, .maxLines = 1,
                                      .ellipsize = TextEllipsize::End});
-          nameLbl->setPosition(rowX + 48.0F, absY + 14.0F);
-          d.soundStreamList->addChild(std::move(nameLbl));
+          nameLbl->setPosition(50.0F, 14.0F);
+          cardPtr->addChild(std::move(nameLbl));
 
           // Mute button: volume/volume-off or microphone/microphone-off.
           auto muteBtn = this->makeHoverButton(instance,
@@ -5943,36 +5884,43 @@ void Bar::updateNotchContent(BarInstance& instance) {
                 }
               },
               32.0F, 16.0F);
-          muteBtn->setPosition(rowX + 906.0F, absY + 6.0F);
+          muteBtn->setPosition(908.0F, 6.0F);
           muteBtn->layout(renderer);
-          d.soundStreamList->addChild(std::move(muteBtn));
+          cardPtr->addChild(std::move(muteBtn));
 
-          // Stream slider: x=236, y=12, width=606, explicitly sized + laid out.
-          auto slider = static_cast<Slider*>(d.soundStreamList->addChild(ui::slider({
+          // Stream slider: x = 240, y = 12, width = 610, white fill.
+          auto slider = static_cast<Slider*>(cardPtr->addChild(ui::slider({
               .minValue = 0.0F, .maxValue = 1.0F, .step = 0.01F,
               .value = std::clamp(s.volume, 0.0f, 1.0f),
               .trackHeight = Style::sliderTrackHeight,
               .thumbSize = Style::sliderThumbSize,
               .controlHeight = Style::controlHeightSm,
-              .width = 606.0F,
+              .width = 610.0F,
               .onValueChanged = [this, id = s.id, isRec](double value) {
                 if (m_audio != nullptr) {
                   if (isRec) m_audio->setSourceOutputVolume(id, static_cast<float>(value));
                   else m_audio->setProgramOutputVolume(id, static_cast<float>(value));
                 }
               },
+              .configure = [](Slider& ctrl) {
+                ctrl.setFillColor(ColorSpec{.fixed = kNotchText});
+                ctrl.setTrackColor(scaleAlpha(ColorSpec{.fixed = kNotchText}, 0.30F));
+              },
           })));
-          slider->setPosition(rowX + 236.0F, absY + 12.0F);
-          slider->setSize(606.0F, slider->height());
+          slider->setPosition(240.0F, 12.0F);
+          slider->setSize(610.0F, slider->height());
           slider->layout(renderer);
+          d.soundStreamSliders.push_back(slider);
 
-          // Percentage readout (right-aligned).
-          auto pctLbl = ui::label({.text = std::format("{:.0f}%", s.volume * 100.0F),
-                                    .fontSize = 12.0F,
-                                    .color = ColorSpec{.fixed = rgbHex(0x8E8E93)}});
-          pctLbl->measure(appRenderer);
-          pctLbl->setPosition(rowX + 852.0F + (42.0F - pctLbl->width()), absY + 14.0F);
-          d.soundStreamList->addChild(std::move(pctLbl));
+          // Integer volume readout (right-aligned, white, 0-100, no % sign).
+          auto pctLbl = ui::label({.text = std::format("{:.0f}", s.volume * 100.0),
+                                    .fontSize = 13.0F,
+                                    .color = ColorSpec{.fixed = kNotchText},
+                                    .minWidth = 36.0F});
+          pctLbl->setTextAlign(TextAlign::End);
+          pctLbl->measure(renderer);
+          pctLbl->setPosition(860.0F, 14.0F);
+          cardPtr->addChild(std::move(pctLbl));
         }
       }
     }
@@ -6770,7 +6718,8 @@ Glyph* Bar::notchHoverIcon(BarInstance& instance, Node* parent, float x, float y
 
 std::unique_ptr<Flex> Bar::makeHoverButton(BarInstance& instance, const std::string& glyphName,
                                            Glyph** outGlyph, std::function<void()> onClick,
-                                           float btn, float glyphSize) {
+                                           float btn, float glyphSize,
+                                           std::function<void(const InputArea::PointerData&)> onRightClick) {
   ui::FlexProps colProps;
   colProps.align = FlexAlign::Center;
   colProps.justify = FlexJustify::Center;
@@ -6806,7 +6755,19 @@ std::unique_ptr<Flex> Bar::makeHoverButton(BarInstance& instance, const std::str
                                  this->animateNotchHoverPill(*inst, pillPtr, false);
                                }
                              },
-                             .onClick = notchVoidClick(std::move(onClick))});
+                             .onClick = [onClick = std::move(onClick),
+                                         onRightClick = std::move(onRightClick)](
+                                 const InputArea::PointerData& data) {
+                               if (onRightClick && data.button == BTN_RIGHT) {
+                                 onRightClick(data);
+                               } else if (onClick) {
+                                  onClick();
+                                }
+                              }});
+  auto* areaPtr = static_cast<InputArea*>(area.get());
+  if (onRightClick) {
+    areaPtr->setAcceptedButtons(InputArea::buttonMask(BTN_LEFT) | InputArea::buttonMask(BTN_RIGHT));
+  }
   colPtr->addChild(std::move(area));
   return col;
 }
@@ -7881,23 +7842,42 @@ void Bar::openShelfContextMenu(wl_surface* surface, const std::string& fpath) {
 void Bar::buildNotchTabNotes(BarInstance& instance) {
   auto& d = instance.notchDashboard;
   Node* t = d.tabs[5];
+  if (t == nullptr) {
+    return;
+  }
+
+  // Scale factor for DPI-aware sizing (must be defined before first use).
+  const float scale = static_cast<float>(instance.scale);
 
   // Notes JSON path.
   std::filesystem::path notesJsonPath = m_shelfDir.parent_path() / "notes.json";
 
-  // ---- Top quick-note input bar (#141416 pill, radius 12) ----
+  // ---- Top quick-note input bar (#141416 pill, radius 10) ----
   d.notesInputPill = static_cast<Node*>(t->addChild(ui::box({.fill = ColorSpec{.fixed = kNotchCard},
                                                               .border = ColorSpec{.fixed = kNotchHairline},
                                                               .borderWidth = 1.0F,
-                                                              .radius = 12.0F,
-                                                              .width = 952.0F, .height = 40.0F})));
-  d.notesInputPill->setPosition(16.0F, 6.0F);
+                                                              .radius = 10.0F * scale,
+                                                              .width = 952.0F, .height = 34.0F})));
+  d.notesInputPill->setPosition(16.0F, 4.0F);
 
-  auto input = ui::input({.placeholder = "Jot something down and press Enter...", .fontSize = 14.0F,
-                          .controlHeight = 36.0F, .width = 920.0F});
-  input->setPosition(16.0F + 16.0F, 6.0F + 2.0F);
+  auto input = ui::input({.placeholder = "Jot something down and press Enter...",
+                          .fontSize = 13.0F,
+                          .controlHeight = 30.0F,
+                          .horizontalPadding = 14.0F,
+                          .width = 924.0F});
+  input->setPosition(16.0F + 14.0F, 4.0F + 2.0F);
   input->setSubmitOnEnter(true);
   input->setFrameVisible(false);
+  input->setOnFocusGain([this, &d]() {
+    if (d.notesInputPill != nullptr) {
+      static_cast<Box*>(d.notesInputPill)->setBorder(ColorSpec{.fixed = rgbHex(0x5B9BFF)}, 1.5F);
+    }
+  });
+  input->setOnFocusLoss([this, &d]() {
+    if (d.notesInputPill != nullptr) {
+      static_cast<Box*>(d.notesInputPill)->setBorder(ColorSpec{.fixed = kNotchHairline}, 1.0F);
+    }
+  });
   input->setOnSubmit([this, &d, notesJsonPath = std::string(notesJsonPath)](const std::string& text) {
     // Trim whitespace.
     std::string trimmed = text;
@@ -8005,15 +7985,194 @@ void Bar::buildNotchTabNotes(BarInstance& instance) {
     // Clear input.
     d.notesQuickInput->setValue("");
 
-    // Force re-render.
+    // Force re-render: update snapshot hash and notify grid immediately.
     d.notesSnapshotHash = "0";
+    if (d.notesGrid != nullptr) {
+      d.notesGrid->notifyDataChanged();
+    }
   });
   d.notesQuickInput = static_cast<Input*>(t->addChild(std::move(input)));
 
-  // ---- Notes list container (scrollable, y=52..202) ----
-  d.notesListContainer = static_cast<Node*>(t->addChild(ui::node({.x = 16.0F, .y = 52.0F,
-                                                                   .width = 952.0F, .height = 150.0F,
-                                                                   .clipChildren = true})));
+  // ---- Notes list: VirtualGridView for smooth scrolling ----
+  d.notesAdapter = new NotesListAdapter(
+      scale,
+      &d.notesEntries,
+      &d.notesPinned,
+      // onCopy
+      [this, &d](std::size_t index) {
+        if (m_clipboard != nullptr && index < d.notesEntries.size()) {
+          m_clipboard->copyText(d.notesEntries[index].first);
+        }
+      },
+      // onTrash
+      [this, &d, notesJsonPath = std::string(notesJsonPath)](std::size_t index) {
+        if (index < d.notesEntries.size()) {
+          std::filesystem::path trashNotesPath = m_shelfDir.parent_path() / "notes.json";
+          std::string slotText = d.notesEntries[index].first;
+          std::vector<std::pair<std::string, std::string>> notes;
+          {
+            std::ifstream ifs(trashNotesPath);
+            if (ifs) {
+              std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+              std::size_t pos = 0;
+              while ((pos = content.find("\"text\"", pos)) != std::string::npos) {
+                std::size_t colon = content.find(':', pos);
+                std::size_t q1 = content.find('"', colon + 1);
+                std::size_t q2 = content.find('"', q1 + 1);
+                if (q1 != std::string::npos && q2 != std::string::npos) {
+                  std::string nt = content.substr(q1 + 1, q2 - q1 - 1);
+                  std::string nts;
+                  std::size_t tsPos = content.find("\"timestamp\"", q2);
+                  if (tsPos != std::string::npos) {
+                    std::size_t tcolon = content.find(':', tsPos);
+                    std::size_t tq1 = content.find('"', tcolon + 1);
+                    std::size_t tq2 = content.find('"', tq1 + 1);
+                    if (tq1 != std::string::npos && tq2 != std::string::npos) {
+                      nts = content.substr(tq1 + 1, tq2 - tq1 - 1);
+                    }
+                  }
+                  if (nt != slotText) {
+                    notes.emplace_back(std::move(nt), std::move(nts));
+                  }
+                }
+                pos = q2 + 1;
+              }
+            }
+          }
+          std::ofstream ofs(trashNotesPath);
+          if (ofs) {
+            ofs << "[\n";
+            for (std::size_t j = 0; j < notes.size(); ++j) {
+              ofs << "  {\"text\": \"" << notes[j].first << "\", \"timestamp\": \"" << notes[j].second << "\"}";
+              if (j + 1 < notes.size()) {
+                ofs << ",";
+              }
+              ofs << "\n";
+            }
+            ofs << "]\n";
+            d.notesSnapshotHash = "0";
+            if (d.notesGrid != nullptr) {
+              d.notesGrid->notifyDataChanged();
+            }
+          }
+        }
+      },
+      // onToggle
+      [this, &d](std::size_t index) {
+        if (index < d.notesEntries.size()) {
+          std::filesystem::path toggleNotesPath = m_shelfDir.parent_path() / "notes.json";
+          std::string slotText = d.notesEntries[index].first;
+          std::string slotTimestamp = d.notesEntries[index].second;
+          std::vector<std::pair<std::string, std::string>> notes;
+          std::vector<bool> notesPinned2;
+          {
+            std::ifstream ifs(toggleNotesPath);
+            if (ifs) {
+              std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+              std::size_t pos = 0;
+              while ((pos = content.find("\"text\"", pos)) != std::string::npos) {
+                std::size_t colon = content.find(':', pos);
+                std::size_t q1 = content.find('"', colon + 1);
+                std::size_t q2 = content.find('"', q1 + 1);
+                if (q1 != std::string::npos && q2 != std::string::npos) {
+                  std::string nt = content.substr(q1 + 1, q2 - q1 - 1);
+                  std::string nts;
+                  std::size_t tsPos = content.find("\"timestamp\"", q2);
+                  if (tsPos != std::string::npos) {
+                    std::size_t tcolon = content.find(':', tsPos);
+                    std::size_t tq1 = content.find('"', tcolon + 1);
+                    std::size_t tq2 = content.find('"', tq1 + 1);
+                    if (tq1 != std::string::npos && tq2 != std::string::npos) {
+                      nts = content.substr(tq1 + 1, tq2 - tq1 - 1);
+                    }
+                  }
+                  bool np = false;
+                  std::size_t pPos = content.find("\"pinned\"", q2);
+                  if (pPos != std::string::npos && pPos < content.find("\"text\"", q2 + 1)) {
+                    std::size_t pcolon = content.find(':', pPos);
+                    std::size_t pval = content.find_first_not_of(" \t\n\r", pcolon + 1);
+                    if (pval != std::string::npos && content[pval] == 't') {
+                      np = true;
+                    }
+                  }
+                  notes.emplace_back(std::move(nt), std::move(nts));
+                  notesPinned2.push_back(np);
+                }
+                pos = q2 + 1;
+              }
+            }
+          }
+          // Toggle this note's pinned state by matching text+timestamp.
+          for (std::size_t j = 0; j < d.notesEntries.size(); ++j) {
+            if (d.notesEntries[j].first == slotText && d.notesEntries[j].second == slotTimestamp) {
+              if (j < notesPinned2.size()) {
+                notesPinned2[j] = !notesPinned2[j];
+              }
+              break;
+            }
+          }
+          std::ofstream ofs(toggleNotesPath);
+          if (ofs) {
+            ofs << "[\n";
+            for (std::size_t j = 0; j < notes.size(); ++j) {
+              ofs << "  {\"text\": \"" << notes[j].first << "\", \"timestamp\": \"" << notes[j].second << "\"}";
+              if (j + 1 < notes.size()) {
+                ofs << ",";
+              }
+              ofs << "\n";
+            }
+            ofs << "]\n";
+            d.notesSnapshotHash = "0";
+            if (d.notesGrid != nullptr) {
+              d.notesGrid->notifyDataChanged();
+            }
+          }
+        }
+      }
+  );
+
+  // Notes list container (Flex) at y=44, height=160 (fills remaining space).
+  auto notesListFlex = ui::column({
+      .align = FlexAlign::Stretch,
+      .gap = 0.0F,
+      .clipChildren = true,
+      .width = 952.0F,
+      .height = 160.0F,
+  });
+  d.notesListContainer = notesListFlex.get();
+  d.notesListContainer->setPosition(16.0F, 44.0F);
+  d.notesListContainer->setSize(952.0F, 160.0F);
+  t->addChild(std::move(notesListFlex));
+
+  // VirtualGridView inside the flex container.
+  d.notesGrid = static_cast<VirtualGridView*>(d.notesListContainer->addChild(
+      ui::virtualGridView({
+          .out = &d.notesGrid,
+          .state = nullptr,
+          .contentScale = scale,
+          .columns = 1,
+          .minCellWidth = std::nullopt,
+          .cellHeight = kNotesRowHeight * scale,
+          .squareCells = false,
+          .columnGap = 0.0F,
+          .rowGap = 4.0F * scale,
+          .overscanRows = kNotesOverscanRows,
+          .itemCursorShape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
+          .scrollbarVisible = true,
+          .scrollCardStyleScale = std::nullopt,
+          .adapter = d.notesAdapter,
+          .flexGrow = 1.0F,
+      })
+  ));
+
+  // Empty state label (overlay on top of the list container).
+  auto emptyLbl = ui::label({.text = "No notes yet. Jot something down above.",
+                             .color = ColorSpec{.fixed = kNotchTextMuted}});
+  emptyLbl->setFontSize(Style::fontSizeCaption * scale);
+  emptyLbl->setPosition(952.0F * 0.5F - 110.0F, 117.0F);
+  emptyLbl->setVisible(false);
+  emptyLbl->setParticipatesInLayout(false);
+  d.notesEmptyLabel = static_cast<Label*>(t->addChild(std::move(emptyLbl)));
 }
 
 // ===========================================================================
@@ -8115,6 +8274,7 @@ void Bar::buildNotchTabCalendar(BarInstance& instance) {
   auto reminderInput = ui::input({.placeholder = "Add a reminder for this date and press Enter...",
                                   .fontSize = 13.0F, .controlHeight = 32.0F, .width = 536.0F});
   reminderInput->setPosition(384.0F + 16.0F, 48.0F + 2.0F);
+  reminderInput->setMultiline(true);  // Enable multiline so setSubmitOnEnter works for Enter key
   reminderInput->setSubmitOnEnter(true);
   reminderInput->setFrameVisible(false);
   reminderInput->setOnSubmit([this, &d](const std::string& text) {
@@ -8403,131 +8563,123 @@ void Bar::buildNotchTabSearch(BarInstance& instance) {
 void Bar::buildNotchTabSound(BarInstance& instance) {
   auto& d = instance.notchDashboard;
   Node* t = d.tabs[8];
+  Renderer& renderer = instance.surface->renderTarget().renderer();
 
-  // ---- Top control strip (y = 4, h = 38) — symmetric Output (left) + Input (right) halves ----
-  auto strip = ui::node({.x = 0.0F, .y = 0.0F, .width = kNotchContentW, .height = 38.0F,
+  // ---- Top master audio bar (y = 4, h = 36, full content width) ----
+  auto strip = ui::node({.x = 0.0F, .y = 0.0F, .width = kNotchContentW, .height = 36.0F,
                          .participatesInLayout = false});
   auto* sp = strip.get();
 
-  // ===== Output half (x = 16 .. 486) =====
-  // Output sink selector pill: x=16, y=4, w=186, h=36, radius 10, #141416 + 1px #2B2B2F border.
+  // Output sink selector pill: x = 16, y = 4, w = 290, h = 36, radius 10,
+  // fill #141416, 1px #2B2B2F border.
   auto sinkPill = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x141416)},
                            .border = ColorSpec{.fixed = rgbHex(0x2B2B2F)}, .borderWidth = 1.0F,
-                           .radius = 10.0F, .width = 186.0F, .height = 36.0F});
+                           .radius = 10.0F, .width = 290.0F, .height = 36.0F});
   sinkPill->setPosition(16.0F, 4.0F);
   sp->addChild(std::move(sinkPill));
 
   d.soundSinkName = static_cast<Label*>(sp->addChild(ui::label({.text = "", .fontSize = 13.0F,
-                                                                   .fontWeight = FontWeight::Bold,
-                                                                   .color = ColorSpec{.fixed = kNotchText},
-                                                                   .maxWidth = 142.0F, .maxLines = 1,
-                                                                   .ellipsize = TextEllipsize::End})));
-  d.soundSinkName->measure(instance.surface->renderTarget().renderer());
-  const float pillLocalY = (36.0F - d.soundSinkName->height()) * 0.5F;
-  d.soundSinkName->setPosition(24.0F, pillLocalY);
+                                                                  .fontWeight = FontWeight::Bold,
+                                                                  .color = ColorSpec{.fixed = kNotchText},
+                                                                  .maxWidth = 246.0F, .maxLines = 1,
+                                                                  .ellipsize = TextEllipsize::End})));
+  d.soundSinkName->measure(renderer);
+  const float sinkNameY = (36.0F - d.soundSinkName->height()) * 0.5F;
+  d.soundSinkName->setPosition(24.0F, sinkNameY);
 
   d.soundSinkChevronGlyph = static_cast<Glyph*>(sp->addChild(ui::glyph({.glyph = "chevron-down",
-                                                                         .glyphSize = 14.0F,
-                                                                         .color = ColorSpec{.fixed = kNotchTextMuted}})));
-  d.soundSinkChevronGlyph->setPosition(162.0F, 15.0F);
+                                                                          .glyphSize = 14.0F,
+                                                                          .color = ColorSpec{.fixed = kNotchTextMuted}})));
+  d.soundSinkChevronGlyph->setPosition(286.0F, 11.0F);
 
-  auto sinkArea = ui::inputArea({.x = 16.0F, .y = 4.0F, .width = 186.0F, .height = 36.0F,
+  auto sinkArea = ui::inputArea({.x = 16.0F, .y = 4.0F, .width = 290.0F, .height = 36.0F,
                                  .onClick = notchVoidClick([this, &instance, &d]() {
                                    openNotchSinkDropdown(instance, d.soundSinkChevronGlyph);
                                  })});
   sp->addChild(std::move(sinkArea));
 
-  // Output mute toggle button: x=208, y=7, 30x30.
+  // Output mute toggle: x = 318, y = 6, 32x32, centered on the y = 22 line.
+  float masterVol = 0.65F;
+  if (m_audio != nullptr) {
+    if (const auto* sink = m_audio->defaultSink()) {
+      masterVol = std::clamp(sink->volume, 0.0f, 1.0f);
+    }
+  }
   auto masterMuteBtn = this->makeHoverButton(instance, "volume", &d.soundMasterMuteGlyph,
       [this]() {
         if (m_audio != nullptr) {
-          const auto* sink = m_audio->defaultSink();
-          if (sink != nullptr) {
+          if (const auto* sink = m_audio->defaultSink()) {
             m_audio->setMuted(!sink->muted);
           }
         }
       },
       32.0F, 16.0F);
-  masterMuteBtn->setPosition(208.0F, 6.0F);
-  masterMuteBtn->layout(instance.surface->renderTarget().renderer());
+  masterMuteBtn->setPosition(318.0F, 6.0F);
+  masterMuteBtn->layout(renderer);
   d.soundMasterMuteBtn = masterMuteBtn.get();
   sp->addChild(std::move(masterMuteBtn));
 
-  // Output slider: x=244, y=12, w=194 (20px control centered at y=22).
+  // Long master output slider: x = 358, y = 12, w = 456, white fill.
   d.soundMasterVolume = static_cast<Slider*>(sp->addChild(ui::slider({
-      .minValue = 0.0F, .maxValue = 1.0F, .step = 0.01F, .value = 0.65F,
+      .minValue = 0.0F, .maxValue = 1.0F, .step = 0.01F, .value = masterVol,
       .trackHeight = Style::sliderTrackHeight, .thumbSize = Style::sliderThumbSize,
-      .controlHeight = Style::controlHeightSm, .width = 192.0F,
+      .controlHeight = Style::controlHeightSm, .width = 456.0F,
       .onValueChanged = [this](double value) {
         if (m_audio != nullptr) m_audio->setVolume(static_cast<float>(value));
       },
+      .configure = [](Slider& slider) {
+        slider.setFillColor(ColorSpec{.fixed = kNotchText});
+        slider.setTrackColor(scaleAlpha(ColorSpec{.fixed = kNotchText}, 0.30F));
+      },
   })));
-  d.soundMasterVolume->setPosition(246.0F, 12.0F);
+  d.soundMasterVolume->setPosition(358.0F, 12.0F);
 
-  d.soundMasterPct = static_cast<Label*>(sp->addChild(ui::label({.text = "65%", .fontSize = 12.0F,
-                                                                    .color = ColorSpec{.fixed = kNotchTextMuted}})));
-  d.soundMasterPct->setPosition(444.0F, 14.0F);
+  // Numeric master volume readout: x = 822, y = 14, w = 36, right-aligned, white, integer 0-100.
+  d.soundMasterPct = static_cast<Label*>(sp->addChild(ui::label({.text = "100", .fontSize = 13.0F,
+                                                                   .color = ColorSpec{.fixed = kNotchText},
+                                                                   .minWidth = 36.0F})));
+  d.soundMasterPct->setTextAlign(TextAlign::End);
+  d.soundMasterPct->measure(renderer);
+  d.soundMasterPct->setPosition(822.0F, 14.0F);
 
-  // ===== Input half (x = 498 .. 968) =====
-  // Input source selector pill: x=498, y=4, w=186, h=36, radius 10, #141416 + 1px #2B2B2F border.
-  auto sourcePill = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x141416)},
-                             .border = ColorSpec{.fixed = rgbHex(0x2B2B2F)}, .borderWidth = 1.0F,
-                             .radius = 10.0F, .width = 186.0F, .height = 36.0F});
-  sourcePill->setPosition(498.0F, 4.0F);
-  sp->addChild(std::move(sourcePill));
-
-  d.soundSourceName = static_cast<Label*>(sp->addChild(ui::label({.text = "", .fontSize = 13.0F,
-                                                                    .fontWeight = FontWeight::Bold,
-                                                                    .color = ColorSpec{.fixed = kNotchText},
-                                                                    .maxWidth = 142.0F, .maxLines = 1,
-                                                                    .ellipsize = TextEllipsize::End})));
-  d.soundSourceName->measure(instance.surface->renderTarget().renderer());
-  const float sourcePillLocalY = (36.0F - d.soundSourceName->height()) * 0.5F;
-  d.soundSourceName->setPosition(506.0F, sourcePillLocalY);
-
-  d.soundSourceChevronGlyph = static_cast<Glyph*>(sp->addChild(ui::glyph({.glyph = "chevron-down",
-                                                                           .glyphSize = 14.0F,
-                                                                           .color = ColorSpec{.fixed = kNotchTextMuted}})));
-  d.soundSourceChevronGlyph->setPosition(644.0F, 15.0F);
-
-  auto sourceArea = ui::inputArea({.x = 498.0F, .y = 4.0F, .width = 186.0F, .height = 36.0F,
-                                   .onClick = notchVoidClick([this, &instance, &d]() {
-                                     openNotchSourceDropdown(instance, d.soundSourceChevronGlyph);
-                                   })});
-  sp->addChild(std::move(sourceArea));
-
-  // Input mute toggle button: x=690, y=7, 30x30.
+  // Microphone mute toggle: x = 876, y = 6, 32x32, centered on the y = 22 line.
+  // Left-click toggles the default source mute; right-click opens the input source picker.
   auto micMuteBtn = this->makeHoverButton(instance, "microphone", &d.soundMicMuteGlyph,
       [this]() {
         if (m_audio != nullptr) {
-          const auto* source = m_audio->defaultSource();
-          if (source != nullptr) {
+          if (const auto* source = m_audio->defaultSource()) {
             m_audio->setSourceMuted(source->id, !source->muted);
           }
         }
       },
-      32.0F, 16.0F);
-  micMuteBtn->setPosition(690.0F, 6.0F);
-  micMuteBtn->layout(instance.surface->renderTarget().renderer());
+      32.0F, 16.0F,
+      [this, &instance, &d](const InputArea::PointerData& data) {
+        if (data.button == BTN_RIGHT) {
+          openNotchSourceDropdown(instance, d.soundMicMuteGlyph);
+        }
+      });
+  micMuteBtn->setPosition(876.0F, 6.0F);
+  micMuteBtn->layout(renderer);
   d.soundMicMuteBtn = micMuteBtn.get();
   sp->addChild(std::move(micMuteBtn));
 
-  // Input slider: x=728, y=12, w=192 (20px control centered at y=22).
-  d.soundMicVolume = static_cast<Slider*>(sp->addChild(ui::slider({
-      .minValue = 0.0F, .maxValue = 1.0F, .step = 0.01F, .value = 0.65F,
-      .trackHeight = Style::sliderTrackHeight, .thumbSize = Style::sliderThumbSize,
-      .controlHeight = Style::controlHeightSm, .width = 192.0F,
-      .onValueChanged = [this](double value) {
-        if (m_audio != nullptr) m_audio->setMicVolume(static_cast<float>(value));
-      },
-  })));
-  d.soundMicVolume->setPosition(728.0F, 12.0F);
-
-  d.soundMicPct = static_cast<Label*>(sp->addChild(ui::label({.text = "65%", .fontSize = 12.0F,
-                                                              .color = ColorSpec{.fixed = kNotchTextMuted}})));
-  d.soundMicPct->setPosition(926.0F, 14.0F);
+  // Audio settings gear: x = 916, y = 6, 32x32 → Control Center audio panel.
+  auto settingsBtn = this->makeHoverButton(instance, "settings", nullptr,
+      []() { PanelManager::instance().togglePanel("control-center"); },
+      32.0F, 16.0F);
+  settingsBtn->setPosition(916.0F, 6.0F);
+  settingsBtn->layout(renderer);
+  d.soundSettingsBtn = settingsBtn.get();
+  sp->addChild(std::move(settingsBtn));
 
   t->addChild(std::move(strip));
+
+  // "APPLICATIONS" section header beneath the top master bar.
+  auto appsHeader = static_cast<Label*>(t->addChild(ui::label({.text = "APPLICATIONS",
+                                                                 .fontSize = 10.0F,
+                                                                 .fontWeight = FontWeight::Bold,
+                                                                 .color = ColorSpec{.fixed = kNotchTextMuted}})));
+  appsHeader->setPosition(18.0F, 56.0F);
 
   // Empty-state label (hidden when streams exist).
   d.soundEmptyLabel = static_cast<Label*>(t->addChild(ui::label({.text = "No active audio applications",
@@ -8535,11 +8687,17 @@ void Bar::buildNotchTabSound(BarInstance& instance) {
                                                                    .color = ColorSpec{.fixed = rgbHex(0x8E8E93)}})));
   d.soundEmptyLabel->setVisible(false);
 
-  // ---- Per-app stream rows container (y=48..204) ----
-  d.soundStreamList = static_cast<Node*>(t->addChild(ui::node({.x = 16.0F, .y = 48.0F,
-                                                               .width = 952.0F, .height = 156.0F,
-                                                                .participatesInLayout = false})));
-  }
+  // ---- Clipped app list viewport (y = 78 .. 200) ----
+  d.soundAppsViewport = static_cast<Node*>(t->addChild(ui::node({.x = 16.0F, .y = 78.0F,
+                                                                 .width = 952.0F, .height = 122.0F,
+                                                                  .participatesInLayout = false})));
+  d.soundAppsViewport->setClipChildren(true);
+
+  // ---- Per-app stream rows container (inside soundAppsViewport) ----
+  d.soundStreamList = static_cast<Node*>(d.soundAppsViewport->addChild(ui::node({.x = 0.0F, .y = 0.0F,
+                                                                                 .width = 952.0F, .height = 146.0F,
+                                                                                  .participatesInLayout = false})));
+}
 
 
 // ===========================================================================
@@ -9234,10 +9392,9 @@ bool Bar::handleNotchPointerEvent(BarInstance& instance, const PointerEvent& eve
         sy >= kNotchContentY + 52.0F && sy <= kNotchContentY + kNotchContentH &&
         sx >= kNotchContentX && sx <= kNotchContentX + kNotchContentW) {
       auto& d = instance.notchDashboard;
-      const float contentH = static_cast<float>(d.notesEntries.size()) * 48.0F;
-      const float maxScrollY = std::max(0.0F, contentH - 150.0F);
-      d.notesScrollY = std::clamp(d.notesScrollY + static_cast<float>(event.axisValue), 0.0F, maxScrollY);
-      d.notesSnapshotHash = "0"; // force immediate re-render
+      if (d.notesGrid != nullptr) {
+        d.notesGrid->scrollView().scrollBy(static_cast<float>(event.axisValue));
+      }
       return true;
     }
     // Home tab Column 4: Bluetooth device list vertical scroll.
@@ -9254,10 +9411,12 @@ bool Bar::handleNotchPointerEvent(BarInstance& instance, const PointerEvent& eve
       }
       return true;
     }
-    // Sound tab: vertical wheel scroll over the per-app stream rows area
-    // (tab-relative y=48..204, i.e. global y=152..308) when more than 3 apps exist.
+    // Sound tab: smooth vertical wheel scroll over the per-app stream rows area
+    // (tab-relative y=78..200, i.e. global y=182..304) when more apps overflow
+    // the clipped viewport. Uses a persistent float scroll offset so cards move
+    // smoothly without being torn down mid-scroll.
     if (instance.notchActiveTab == 8 && m_audio != nullptr &&
-        sy >= kNotchContentY + 48.0F && sy <= kNotchContentY + kNotchContentH &&
+        sy >= kNotchContentY + 78.0F && sy <= kNotchContentY + 200.0F &&
         sx >= kNotchContentX && sx <= kNotchContentX + kNotchContentW) {
       auto& d = instance.notchDashboard;
       // Count unique applications across playback and recording streams.
@@ -9269,13 +9428,15 @@ bool Bar::handleNotchPointerEvent(BarInstance& instance, const PointerEvent& eve
         appNames.insert(s.applicationName.empty() ? s.name : s.applicationName);
       }
       const int appCount = static_cast<int>(appNames.size());
-      const int maxScroll = std::max(0, appCount - 3);
-      if (event.axisValue > 0.0 && d.soundStreamScrollIndex > 0) {
-        d.soundStreamScrollIndex--;
-      } else if (event.axisValue < 0.0 && d.soundStreamScrollIndex < maxScroll) {
-        d.soundStreamScrollIndex++;
+      const float rowStride = 52.0F;
+      const float viewportH = 122.0F;
+      const float maxScrollY = std::max(0.0f, static_cast<float>(appCount) * rowStride - viewportH);
+      if (event.axisValue > 0.0 && d.soundAppsScrollY > 0.0F) {
+        d.soundAppsScrollY = std::max(0.0F, d.soundAppsScrollY - rowStride * 0.5F);
+      } else if (event.axisValue < 0.0 && d.soundAppsScrollY < maxScrollY) {
+        d.soundAppsScrollY = std::min(maxScrollY, d.soundAppsScrollY + rowStride * 0.5F);
       }
-      d.soundStreamSnapshotHash = "0"; // force immediate re-render
+      d.soundStreamSnapshotHash = "0"; // force immediate re-render with new offset
       return true;
     }
     return false;

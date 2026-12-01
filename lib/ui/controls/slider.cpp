@@ -231,6 +231,16 @@ void Slider::setControlHeight(float height) {
   markLayoutDirty();
 }
 
+void Slider::setFillColor(const ColorSpec& color) {
+  m_fillColor = color;
+  markPaintDirty();
+}
+
+void Slider::setTrackColor(const ColorSpec& color) {
+  m_trackColor = color;
+  markPaintDirty();
+}
+
 void Slider::setWheelAdjustEnabled(bool enabled) { m_wheelAdjustEnabled = enabled; }
 
 void Slider::setOnValueChanged(std::function<void(double)> callback) { m_onValueChanged = std::move(callback); }
@@ -301,6 +311,13 @@ void Slider::applyVisualState() {
   Color fillColor = resolved(ColorRole::Primary);
   Color thumbColor = resolved(ColorRole::OnPrimary);
   Color thumbBorder = resolved(ColorRole::OutlineVariant);
+
+  if (m_trackColor.has_value()) {
+    trackColor = resolveColorSpec(*m_trackColor);
+  }
+  if (m_fillColor.has_value()) {
+    fillColor = resolveColorSpec(*m_fillColor);
+  }
 
   m_thumb->setVisible(m_enabled);
 

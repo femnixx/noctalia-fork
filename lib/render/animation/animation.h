@@ -12,6 +12,7 @@ enum class Easing : std::uint8_t {
   EaseOutCubic,
   EaseInOutCubic,
   EaseOutBack,
+  Spring,
 };
 
 float applyEasing(Easing easing, float t);

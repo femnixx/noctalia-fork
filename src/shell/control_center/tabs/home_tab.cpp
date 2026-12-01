@@ -410,68 +410,74 @@ std::unique_ptr<Flex> HomeTab::create() {
   });
 
   const float artSize = Style::controlHeightLg * 1.22F * scale;
-  auto mediaContent = ui::row(
-      {.align = FlexAlign::Center, .gap = Style::spaceSm * scale},
-      ui::column(
-          {.out = &m_mediaArtSlot,
-           .align = FlexAlign::Center,
-           .justify = FlexJustify::Center,
-           .width = artSize,
-           .height = artSize},
-          ui::glyph({
-              .out = &m_mediaArtFallback,
-              .glyph = "disc",
-              .glyphSize = artSize * 0.55F,
-              .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
-          }),
-          ui::image({
-              .out = &m_mediaArt,
-              .fit = ImageFit::Cover,
-              .radius = Style::scaledRadiusLg(scale),
-              .width = artSize,
-              .height = artSize,
-              .participatesInLayout = false,
-              .configure = [](Image& image) { image.setZIndex(1); },
-          })
-      ),
-      ui::column(
-          {.out = &m_mediaText, .align = FlexAlign::Stretch, .gap = Style::spaceXs * 0.5F * scale, .flexGrow = 1.0F},
-          ui::label({
-              .out = &m_mediaTrack,
-              .text = "...",
-              .fontSize = Style::fontSizeBody * 0.95F * scale,
-              .color = colorSpecFromRole(ColorRole::OnSurface),
-              .maxLines = 1,
-              .ellipsize = TextEllipsize::End,
-          }),
-          ui::label({
-              .out = &m_mediaArtist,
-              .text = i18n::tr("control-center.home.media.no-active-player"),
-              .fontSize = Style::fontSizeCaption * scale,
-              .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
-              .maxLines = 1,
-              .ellipsize = TextEllipsize::End,
-          }),
-          ui::label({
-              .out = &m_mediaStatus,
-              .text = i18n::tr("control-center.home.media.idle"),
-              .fontSize = Style::fontSizeCaption * scale,
-              .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
-              .maxLines = 1,
-              .ellipsize = TextEllipsize::End,
-          }),
-          ui::label({
-              .out = &m_mediaProgress,
-              .text = " ",
-              .fontSize = Style::fontSizeCaption * scale,
-              .color = colorSpecFromRole(ColorRole::Secondary),
-              .maxLines = 1,
-              .ellipsize = TextEllipsize::End,
-              .visible = false,
-          })
-      )
-  );
-  mediaCard->addChild(std::move(mediaContent));
+  // Art slot with floating text labels overlaid on album art (bottom-right).
+  auto mediaArtSlot = ui::flex(FlexDirection::Vertical, {
+      .out = &m_mediaArtSlot,
+      .align = FlexAlign::Center,
+      .justify = FlexJustify::Center,
+      .width = artSize,
+      .height = artSize,
+  });
+  mediaArtSlot->addChild(ui::glyph({
+      .out = &m_mediaArtFallback,
+      .glyph = "disc",
+      .glyphSize = artSize * 0.55F,
+      .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
+  }));
+  mediaArtSlot->addChild(ui::image({
+      .out = &m_mediaArt,
+      .fit = ImageFit::Cover,
+      .radius = Style::scaledRadiusLg(scale),
+      .width = artSize,
+      .height = artSize,
+      .participatesInLayout = false,
+      .configure = [](Image& image) { image.setZIndex(1); },
+  }));
+
+  // Dark translucent pill behind floating labels (bottom-right of art).
+  auto mediaTextPill = ui::box({
+      .fill = colorSpecFromRole(ColorRole::Surface, 0.80F),
+      .border = colorSpecFromRole(ColorRole::OutlineVariant, 0.5F),
+      .borderWidth = 1.0F,
+      .radius = Style::scaledRadiusLg(scale),
+      .participatesInLayout = false,
+  });
+  m_mediaTrack = static_cast<Label*>(mediaTextPill->addChild(ui::label({
+      .text = "...",
+      .fontSize = Style::fontSizeBody * 0.95F * scale,
+      .color = colorSpecFromRole(ColorRole::OnSurface),
+      .maxLines = 1,
+      .ellipsize = TextEllipsize::End,
+      .participatesInLayout = false,
+  })));
+  m_mediaArtist = static_cast<Label*>(mediaTextPill->addChild(ui::label({
+      .text = i18n::tr("control-center.home.media.no-active-player"),
+      .fontSize = Style::fontSizeCaption * scale,
+      .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
+      .maxLines = 1,
+      .ellipsize = TextEllipsize::End,
+      .participatesInLayout = false,
+  })));
+  m_mediaStatus = static_cast<Label*>(mediaTextPill->addChild(ui::label({
+      .text = i18n::tr("control-center.home.media.idle"),
+      .fontSize = Style::fontSizeCaption * scale,
+      .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
+      .maxLines = 1,
+      .ellipsize = TextEllipsize::End,
+      .participatesInLayout = false,
+  })));
+  m_mediaProgress = static_cast<Label*>(mediaTextPill->addChild(ui::label({
+      .text = " ",
+      .fontSize = Style::fontSizeCaption * scale,
+      .color = colorSpecFromRole(ColorRole::Secondary),
+      .maxLines = 1,
+      .ellipsize = TextEllipsize::End,
+      .visible = false,
+      .participatesInLayout = false,
+  })));
+  mediaArtSlot->addChild(std::move(mediaTextPill));
+
+  mediaCard->addChild(std::move(mediaArtSlot));
 
   // Clicking anywhere on the media card opens the media tab.
   m_mediaCardArea = addCardOverlay(*m_mediaCard, [] { openControlCenterTab("media"); });
@@ -832,7 +838,7 @@ void HomeTab::doLayout(Renderer& renderer, float contentWidth, float bodyHeight)
   // Keep the media card height stable: one ellipsized line each, capped to the
   // text column width. Wrapping a long title used to grow this card and stretch
   // the adjacent shortcut buttons (same bottom-row height).
-  const float mediaTextWrap = m_mediaText != nullptr ? innerWidth(m_mediaText) : 1.0F;
+  const float mediaTextWrap = m_mediaArtSlot != nullptr ? innerWidth(m_mediaArtSlot) : 1.0F;
   for (Label* label : {m_mediaTrack, m_mediaArtist, m_mediaStatus, m_mediaProgress}) {
     if (label != nullptr) {
       label->setMaxWidth(mediaTextWrap);
@@ -940,6 +946,68 @@ void HomeTab::doLayout(Renderer& renderer, float contentWidth, float bodyHeight)
   layoutCardOverlays();
   if (m_weatherGlyph != nullptr) {
     m_weatherGlyph->measure(renderer);
+  }
+
+  // Position floating labels pill at bottom-right of album art.
+  if (m_mediaArtSlot != nullptr && m_mediaTextPill != nullptr) {
+    const float scale = contentScale();
+    const float pad = Style::spaceXs * scale * 0.5F;
+    const float artW = m_mediaArtSlot->width();
+    const float artH = m_mediaArtSlot->height();
+
+    float maxLabelW = 0.0F;
+    float totalLabelH = 0.0F;
+    bool anyVisible = false;
+
+    if (m_mediaTrack != nullptr && m_mediaTrack->visible()) {
+      m_mediaTrack->measure(renderer);
+      maxLabelW = std::max(maxLabelW, m_mediaTrack->width());
+      totalLabelH += m_mediaTrack->height() + pad * 0.5F;
+      anyVisible = true;
+    }
+    if (m_mediaArtist != nullptr && m_mediaArtist->visible()) {
+      m_mediaArtist->measure(renderer);
+      maxLabelW = std::max(maxLabelW, m_mediaArtist->width());
+      totalLabelH += m_mediaArtist->height() + pad * 0.5F;
+      anyVisible = true;
+    }
+    if (m_mediaStatus != nullptr && m_mediaStatus->visible()) {
+      m_mediaStatus->measure(renderer);
+      maxLabelW = std::max(maxLabelW, m_mediaStatus->width());
+      totalLabelH += m_mediaStatus->height() + pad * 0.5F;
+      anyVisible = true;
+    }
+    if (m_mediaProgress != nullptr && m_mediaProgress->visible()) {
+      m_mediaProgress->measure(renderer);
+      maxLabelW = std::max(maxLabelW, m_mediaProgress->width());
+      totalLabelH += m_mediaProgress->height() + pad * 0.5F;
+      anyVisible = true;
+    }
+
+    if (anyVisible) {
+      totalLabelH -= pad * 0.5F;
+      const float pillW = std::min(maxLabelW + pad * 2.0F, artW - pad * 2.0F);
+      const float pillH = totalLabelH + pad * 2.0F;
+      m_mediaTextPill->setSize(pillW, pillH);
+      m_mediaTextPill->setPosition(artW - pillW - pad, artH - pillH - pad);
+
+      float labelY = pad;
+      if (m_mediaTrack != nullptr && m_mediaTrack->visible()) {
+        m_mediaTrack->setPosition(pad, labelY);
+        labelY += m_mediaTrack->height() + pad * 0.5F;
+      }
+      if (m_mediaArtist != nullptr && m_mediaArtist->visible()) {
+        m_mediaArtist->setPosition(pad, labelY);
+        labelY += m_mediaArtist->height() + pad * 0.5F;
+      }
+      if (m_mediaStatus != nullptr && m_mediaStatus->visible()) {
+        m_mediaStatus->setPosition(pad, labelY);
+        labelY += m_mediaStatus->height() + pad * 0.5F;
+      }
+      if (m_mediaProgress != nullptr && m_mediaProgress->visible()) {
+        m_mediaProgress->setPosition(pad, labelY);
+      }
+    }
   }
 }
 
@@ -1368,6 +1436,7 @@ void HomeTab::onClose() {
   m_mediaProgress = nullptr;
   m_mediaArt = nullptr;
   m_mediaArtSlot = nullptr;
+  m_mediaTextPill = nullptr;
   m_mediaArtFallback = nullptr;
   m_loadedMediaArtUrl.clear();
   m_mediaPositionBusName.clear();

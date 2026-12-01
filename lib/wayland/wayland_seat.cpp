@@ -10,6 +10,7 @@
 #include <linux/input-event-codes.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <wayland-client-protocol.h>
 #include <xkbcommon/xkbcommon-compose.h>
 #include <xkbcommon/xkbcommon-names.h>
 #include <xkbcommon/xkbcommon.h>
@@ -52,6 +53,15 @@ namespace {
       .cancel = &WaylandSeat::handleTouchCancel,
       .shape = [](void*, wl_touch*, std::int32_t, std::int32_t, std::int32_t) {},
       .orientation = [](void*, wl_touch*, std::int32_t, std::int32_t) {},
+  };
+
+  const wl_data_device_listener kDataDeviceListener = {
+      .data_offer = &WaylandSeat::handleDataDeviceOffer,
+      .enter = &WaylandSeat::handleDataDeviceEnter,
+      .leave = &WaylandSeat::handleDataDeviceLeave,
+      .motion = &WaylandSeat::handleDataDeviceMotion,
+      .drop = &WaylandSeat::handleDataDeviceDrop,
+      .selection = &WaylandSeat::handleDataDeviceSelection,
   };
 
   constexpr Logger kLog("seat");
@@ -100,6 +110,19 @@ void WaylandSeat::setLockKeysChangeCallback(LockKeysChangeCallback callback) {
 
 void WaylandSeat::setKeyboardLayoutChangeCallback(KeyboardLayoutChangeCallback callback) {
   m_keyboardLayoutChangeCallback = std::move(callback);
+}
+
+void WaylandSeat::setDataDeviceEventCallback(DataDeviceEventCallback callback) {
+  m_dataDeviceEventCallback = std::move(callback);
+}
+
+void WaylandSeat::setDataDeviceManager(wl_data_device_manager* manager) {
+  m_dataDeviceManager = manager;
+  if (m_seat != nullptr && m_dataDevice == nullptr && m_dataDeviceManager != nullptr) {
+    m_dataDevice = wl_data_device_manager_get_data_device(m_dataDeviceManager, m_seat);
+    wl_data_device_add_listener(m_dataDevice, &kDataDeviceListener, this);
+    kLog.info("data device: bound");
+  }
 }
 
 void WaylandSeat::notifyLayoutIfChanged() {
@@ -169,6 +192,10 @@ void WaylandSeat::cleanup() {
     wl_pointer_destroy(m_pointer);
     m_pointer = nullptr;
   }
+  if (m_dataDevice != nullptr) {
+    wl_data_device_destroy(m_dataDevice);
+    m_dataDevice = nullptr;
+  }
   m_cursorShapeManager = nullptr;
 
   if (m_touch != nullptr) {
@@ -235,6 +262,11 @@ void WaylandSeat::handleSeatCapabilities(void* data, wl_seat* seat, std::uint32_
     if (self->m_cursorShapeManager != nullptr) {
       self->m_cursorShapeDevice = wp_cursor_shape_manager_v1_get_pointer(self->m_cursorShapeManager, self->m_pointer);
       kLog.info("pointer: cursor-shape-v1 available");
+    }
+    if (self->m_dataDeviceManager != nullptr && self->m_dataDevice == nullptr) {
+      self->m_dataDevice = wl_data_device_manager_get_data_device(self->m_dataDeviceManager, self->m_seat);
+      wl_data_device_add_listener(self->m_dataDevice, &kDataDeviceListener, self);
+      kLog.info("data device: bound");
     }
   } else if (!hasPointer && self->m_pointer != nullptr) {
     if (self->m_cursorShapeDevice != nullptr) {
@@ -460,6 +492,49 @@ void WaylandSeat::handlePointerFrame(void* data, wl_pointer* /*pointer*/) {
     self->m_pointerEventCallback(event);
   }
 }
+
+void WaylandSeat::handleDataDeviceOffer(void* data, wl_data_device* /*device*/, wl_data_offer* id) {
+  auto* self = static_cast<WaylandSeat*>(data);
+  self->m_dragOffer = id;
+}
+
+void WaylandSeat::handleDataDeviceEnter(void* data, wl_data_device* /*device*/, std::uint32_t serial, wl_surface* surface, wl_fixed_t x, wl_fixed_t y, wl_data_offer* id) {
+  auto* self = static_cast<WaylandSeat*>(data);
+  self->m_dragOffer = id;
+  if (self->m_dataDeviceEventCallback) {
+    self->m_dataDeviceEventCallback(DataDeviceEventInfo{
+        .type = DataDeviceEvent::DragEnter, .surface = surface, .offer = id, .serial = serial,
+        .sx = wl_fixed_to_double(x), .sy = wl_fixed_to_double(y)});
+  }
+}
+
+void WaylandSeat::handleDataDeviceLeave(void* data, wl_data_device* /*device*/) {
+  auto* self = static_cast<WaylandSeat*>(data);
+  self->m_dragOffer = nullptr;
+  if (self->m_dataDeviceEventCallback) {
+    self->m_dataDeviceEventCallback(DataDeviceEventInfo{.type = DataDeviceEvent::DragLeave});
+  }
+}
+
+void WaylandSeat::handleDataDeviceMotion(void* data, wl_data_device* /*device*/, std::uint32_t /*time*/, wl_fixed_t x, wl_fixed_t y) {
+  auto* self = static_cast<WaylandSeat*>(data);
+  if (self->m_dataDeviceEventCallback) {
+    self->m_dataDeviceEventCallback(DataDeviceEventInfo{
+        .type = DataDeviceEvent::DragMotion, .surface = self->m_lastPointerSurface,
+        .offer = self->m_dragOffer, .sx = wl_fixed_to_double(x), .sy = wl_fixed_to_double(y)});
+  }
+}
+
+void WaylandSeat::handleDataDeviceDrop(void* data, wl_data_device* /*device*/) {
+  auto* self = static_cast<WaylandSeat*>(data);
+  if (self->m_dataDeviceEventCallback) {
+    self->m_dataDeviceEventCallback(DataDeviceEventInfo{
+        .type = DataDeviceEvent::DragDrop, .surface = self->m_lastPointerSurface, .offer = self->m_dragOffer});
+  }
+  self->m_dragOffer = nullptr;
+}
+
+void WaylandSeat::handleDataDeviceSelection(void* /*data*/, wl_data_device* /*device*/, wl_data_offer* /*id*/) {}
 
 void WaylandSeat::handleTouchDown(
     void* data, wl_touch* /*touch*/, std::uint32_t serial, std::uint32_t time, wl_surface* surface, std::int32_t id,

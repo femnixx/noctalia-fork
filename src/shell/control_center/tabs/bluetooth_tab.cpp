@@ -6,7 +6,6 @@
 #include "render/core/renderer.h"
 #include "shell/panel/panel_manager.h"
 #include "ui/builders.h"
-#include "ui/controls/collapsible.h"
 #include "ui/palette.h"
 #include "ui/style.h"
 
@@ -22,8 +21,6 @@
 using namespace control_center;
 
 namespace {
-
-  constexpr float kRowMinHeight = Style::controlHeightLg;
 
   // Bounds an explicit Rescan: BlueZ discovery is stopped again when this window elapses.
   constexpr auto kDiscoveryTimeout = std::chrono::seconds(10);
@@ -89,8 +86,6 @@ namespace {
   // reshuffles rows under the pointer mid-scan.
   int signalBandFromRssi(std::int16_t rssi) { return std::min(signalPercentFromRssi(rssi) / 20, 4); }
 
-  std::string percentText(int percent) { return std::to_string(percent) + "%"; }
-
   // Bucket first, then strongest band, then a stable alias/path tiebreak so equally
   // named devices keep their order across rebuilds.
   std::vector<BluetoothDeviceInfo> sortedDevices(std::vector<BluetoothDeviceInfo> devices) {
@@ -127,127 +122,79 @@ namespace {
   // so no device path or alias can contain it.
   constexpr char kAvailableKeySeparator = '\0';
 
-  std::unique_ptr<Flex> makeMetricPill(const char* glyphName, std::string text, float scale, Label** valueOut) {
-    return ui::row(
-        {.align = FlexAlign::Center, .gap = Style::spaceXs * 0.5F * scale},
-        ui::glyph({
-            .glyph = glyphName,
-            .glyphSize = Style::fontSizeCaption * scale,
-            .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
-        }),
-        ui::label({
-            .out = valueOut,
-            .text = std::move(text),
-            .fontSize = Style::fontSizeCaption * scale,
-            .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
-        })
-    );
-  }
-
 } // namespace
 
-class BluetoothDeviceRow : public Collapsible {
+class BluetoothDeviceRow : public Flex {
 public:
   BluetoothDeviceRow(BluetoothDeviceInfo device, BluetoothService* service, float scale)
       : m_device(std::move(device)), m_service(service) {
-    setScale(scale);
+    setDirection(FlexDirection::Horizontal);
+    setAlign(FlexAlign::Center);
+    setGap(Style::spaceSm * scale);
+    setPadding(Style::spaceXs * scale, Style::spaceMd * scale);
     setRadius(Style::scaledRadiusMd(scale));
     setFill(colorSpecFromRole(ColorRole::Surface));
     clearBorder();
 
-    auto header = ui::row(
-        {.align = FlexAlign::Center,
-         .gap = Style::spaceSm * scale,
-         .padding = Style::spaceSm * scale,
-         .minHeight = kRowMinHeight * scale},
+    // Device icon.
+    addChild(
         ui::glyph({
             .glyph = glyphFor(m_device.kind),
             .glyphSize = Style::fontSizeBody * scale,
             .color = colorSpecFromRole(ColorRole::OnSurface),
-        }),
+        })
+    );
+
+    // Device name (flexes to fill).
+    addChild(
         ui::label({
             .text = m_device.alias,
             .fontSize = Style::fontSizeBody * scale,
             .fontWeight = m_device.connected ? FontWeight::Bold : FontWeight::Normal,
             .color = colorSpecFromRole(ColorRole::OnSurface),
+            .maxLines = 1,
+            .ellipsize = TextEllipsize::End,
             .flexGrow = 1.0F,
         })
     );
-    header->setPadding(Style::spaceSm * scale, Style::spaceMd * scale);
 
-    auto metrics = ui::row({
-        .align = FlexAlign::Center,
-        .gap = Style::spaceSm * scale,
-    });
-
-    if (m_device.hasBattery) {
-      metrics->addChild(
-          makeMetricPill("battery", percentText(static_cast<int>(m_device.batteryPercent)), scale, &m_batteryValue)
-      );
-    }
-    if (m_device.hasRssi && bucketFor(m_device) == DeviceBucket::Available) {
-      metrics->addChild(
-          makeMetricPill("antenna-bars-5", percentText(signalPercentFromRssi(m_device.rssi)), scale, &m_signalValue)
-      );
-    }
-    if (!metrics->children().empty()) {
-      header->addChild(std::move(metrics));
-    }
-
-    const auto bucket = bucketFor(m_device);
-
-    if (m_device.connecting) {
-      header->addChild(
-          ui::spinner({
-              .out = &m_connectingSpinner,
-              .color = colorSpecFromRole(ColorRole::Primary),
-              .spinnerSize = Style::baseGlyphSize * scale,
-          })
-      );
+    // Connect / disconnect button (plug glyph).
+    ButtonVariant primaryVariant = ButtonVariant::Default;
+    std::string primaryGlyph;
+    if (m_device.connected) {
+      primaryVariant = ButtonVariant::Destructive;
+      primaryGlyph = "plug-off";
+    } else if (m_device.paired) {
+      primaryGlyph = "plug";
     } else {
-      ButtonVariant primaryVariant = ButtonVariant::Default;
-      std::string primaryGlyph;
-      switch (bucket) {
-      case DeviceBucket::Connected:
-        primaryVariant = ButtonVariant::Destructive;
-        primaryGlyph = "plug-off";
-        break;
-      case DeviceBucket::Paired:
-        primaryGlyph = "plug";
-        break;
-      case DeviceBucket::Available:
-        primaryGlyph = "bluetooth";
-        break;
-      }
-      auto primary = ui::button({
-          .glyph = std::move(primaryGlyph),
-          .glyphSize = Style::fontSizeBody * scale,
-          .variant = primaryVariant,
-          .padding = Style::spaceXs * scale,
-          .radius = Style::scaledRadiusSm(scale),
-          .onClick = [this] {
-            if (m_service == nullptr) {
-              return;
-            }
-            switch (bucketFor(m_device)) {
-            case DeviceBucket::Connected:
-              m_service->disconnectDevice(m_device.path);
-              break;
-            case DeviceBucket::Paired:
-              m_service->connect(m_device.path);
-              break;
-            case DeviceBucket::Available:
-              m_service->pair(m_device.path);
-              break;
-            }
-            PanelManager::instance().refresh();
-          },
-      });
-      header->addChild(std::move(primary));
+      primaryGlyph = "bluetooth";
     }
+    addChild(
+        ui::button({
+            .glyph = std::move(primaryGlyph),
+            .glyphSize = Style::fontSizeBody * scale,
+            .variant = primaryVariant,
+            .padding = Style::spaceXs * scale,
+            .radius = Style::scaledRadiusSm(scale),
+            .onClick = [this] {
+              if (m_service == nullptr) {
+                return;
+              }
+              if (m_device.connected) {
+                m_service->disconnectDevice(m_device.path);
+              } else if (m_device.paired) {
+                m_service->connect(m_device.path);
+              } else {
+                m_service->pair(m_device.path);
+              }
+              PanelManager::instance().refresh();
+            },
+        })
+    );
 
+    // Trash button (for paired devices).
     if (m_device.paired) {
-      header->addChild(
+      addChild(
           ui::button({
               .glyph = "trash",
               .glyphSize = Style::fontSizeBody * scale,
@@ -264,92 +211,21 @@ public:
       );
     }
 
-    setHeader(std::move(header));
-
-    auto bodyColumn = ui::column({
-        .align = FlexAlign::Stretch,
-        .gap = Style::spaceSm * scale,
-        .configure = [scale](Flex& col) {
-          col.setPadding(
-              Style::spaceXs * scale, Style::spaceMd * scale, Style::spaceSm * scale, Style::spaceMd * scale
-          );
-        },
-    });
-
-    if (m_device.paired) {
-      bodyColumn->addChild(
-          ui::row(
-              {.align = FlexAlign::Center, .gap = Style::spaceSm * scale},
-              ui::label({
-                  .text = i18n::tr("control-center.bluetooth.auto-reconnect"),
-                  .fontSize = Style::fontSizeCaption * scale,
-                  .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
-                  .flexGrow = 1.0F,
-              }),
-              ui::toggle({
-                  .checkedImmediate = m_device.trusted,
-                  .toggleSize = ToggleSize::Small,
-                  .scale = scale,
-                  .onChange = [this](bool checked) {
-                    if (m_service != nullptr) {
-                      m_service->setTrusted(m_device.path, checked);
-                    }
-                  },
-              })
-          )
-      );
-    }
-
-    bodyColumn->addChild(
-        ui::row(
-            {.align = FlexAlign::Center, .gap = Style::spaceSm * scale},
-            ui::label({
-                .text = i18n::tr("control-center.bluetooth.address"),
-                .fontSize = Style::fontSizeCaption * scale,
-                .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
-                .flexGrow = 1.0F,
-            }),
-            ui::label(
-                {.text = m_device.address,
-                 .fontSize = Style::fontSizeCaption * scale,
-                 .color = colorSpecFromRole(ColorRole::OnSurface)}
-            )
-        )
+    // Chevron arrow on the right.
+    addChild(
+        ui::glyph({
+            .glyph = "chevron-right",
+            .glyphSize = Style::fontSizeBody * scale,
+            .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
+        })
     );
-
-    setBody(std::move(bodyColumn));
-  }
-
-  void startConnectingSpinner() {
-    if (m_connectingSpinner != nullptr) {
-      m_connectingSpinner->start();
-    }
   }
 
   const std::string& devicePath() const noexcept { return m_device.path; }
 
-  // Refresh the values that move while a scan runs. Which pills exist is fixed at
-  // construction (it belongs to the list structure key); only their text is live.
-  // Returns true when a value actually changed, i.e. the row needs relayout.
-  bool syncLiveMetrics(const BluetoothDeviceInfo& device) {
-    bool changed = false;
-    if (m_batteryValue != nullptr && m_batteryValue->setText(percentText(static_cast<int>(device.batteryPercent)))) {
-      changed = true;
-    }
-    if (m_signalValue != nullptr && m_signalValue->setText(percentText(signalPercentFromRssi(device.rssi)))) {
-      changed = true;
-    }
-    m_device.batteryPercent = device.batteryPercent;
-    m_device.rssi = device.rssi;
-    return changed;
-  }
-
 private:
   BluetoothDeviceInfo m_device;
   BluetoothService* m_service = nullptr;
-  Spinner* m_connectingSpinner = nullptr;
-  Label* m_batteryValue = nullptr;
-  Label* m_signalValue = nullptr;
 };
 
 BluetoothTab::BluetoothTab(BluetoothService* service, BluetoothAgent* agent) : m_service(service), m_agent(agent) {}
@@ -782,17 +658,8 @@ std::string BluetoothTab::structureKey(const std::vector<BluetoothDeviceInfo>& d
 }
 
 bool BluetoothTab::syncDeviceRows() {
-  if (m_service == nullptr || m_deviceRows.empty()) {
-    return false;
-  }
-  bool changed = false;
-  for (const auto& d : m_service->devices()) {
-    const auto it = m_deviceRows.find(d.path);
-    if (it != m_deviceRows.end() && it->second->syncLiveMetrics(d)) {
-      changed = true;
-    }
-  }
-  return changed;
+  // Flat device rows have no live-updating metric pills; nothing to refresh in place.
+  return false;
 }
 
 void BluetoothTab::rebuildDeviceList(Renderer& renderer) {
@@ -859,13 +726,6 @@ void BluetoothTab::rebuildDeviceList(Renderer& renderer) {
   m_lastRebuildAt = now;
   const float scale = contentScale();
 
-  std::unordered_set<std::string> expandedPaths;
-  for (const auto& [path, row] : m_deviceRows) {
-    if (row->expanded()) {
-      expandedPaths.insert(path);
-    }
-  }
-
   m_deviceRows.clear();
 
   // Keep the adapter card: recreating it restarts the scan spinner and drops hover state.
@@ -904,39 +764,6 @@ void BluetoothTab::rebuildDeviceList(Renderer& renderer) {
             .fontSize = Style::fontSizeBody * scale,
             .color = colorSpecFromRole(ColorRole::OnSurface),
             .flexGrow = 1.0F,
-        })
-    );
-
-    powerRow->addChild(
-        ui::spinner({
-            .out = &m_scanSpinner,
-            .color = colorSpecFromRole(ColorRole::Primary),
-            .spinnerSize = Style::baseGlyphSize * scale,
-            .visible = false,
-        })
-    );
-
-    powerRow->addChild(
-        ui::button({
-            .out = &m_rescanButton,
-            .glyph = "refresh",
-            .glyphSize = Style::baseGlyphSize * scale,
-            .enabled = s.adapterPresent && s.powered,
-            .variant = ButtonVariant::Ghost,
-            .minHeight = Style::fontSizeBody * scale,
-            .padding = Style::spaceXs * scale,
-            .radius = Style::scaledRadiusSm(scale),
-            .onClick = [this] {
-              if (m_service == nullptr) {
-                return;
-              }
-              // Repeated clicks renew the scan window instead of restarting discovery.
-              if (m_discoveryLease == DiscoveryLease::None) {
-                m_discoveryLease = DiscoveryLease::Pending;
-                m_service->startDiscovery();
-              }
-              m_discoveryTimer.start(kDiscoveryTimeout, [this] { stopRequestedDiscovery(); });
-            },
         })
     );
 
@@ -1043,8 +870,6 @@ void BluetoothTab::rebuildDeviceList(Renderer& renderer) {
     auto row = std::make_unique<BluetoothDeviceRow>(device, m_service, scale);
     auto* rowPtr = row.get();
     bucketCard->addChild(std::move(row));
-    rowPtr->setExpandedImmediate(expandedPaths.contains(device.path));
-    rowPtr->startConnectingSpinner();
     m_deviceRows.emplace(rowPtr->devicePath(), rowPtr);
   }
   m_list->layout(renderer);

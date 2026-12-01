@@ -10,6 +10,7 @@
 #include "i18n/i18n.h"
 #include "render/core/async_texture_cache.h"
 #include "render/core/color.h"
+#include "render/core/image_decoder.h"
 #include "render/core/renderer.h"
 #include "render/scene/input_area.h"
 #include "shell/control_center/tab.h"
@@ -28,6 +29,8 @@
 #include <chrono>
 #include <cmath>
 #include <ctime>
+#include <filesystem>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -45,6 +48,13 @@ namespace {
   constexpr auto kPreviewPayloadDebounceInterval = std::chrono::milliseconds(75);
   constexpr auto kFilterDebounceInterval = std::chrono::milliseconds(120);
   constexpr Logger kLog("clipboard");
+
+  // Jet-black notch color tokens (matching src/shell/bar/bar.cpp).
+  constexpr Color kNotchCard = rgbHex(0x141416);
+  constexpr Color kNotchPill = rgbHex(0x222225);
+  constexpr Color kNotchText = rgbHex(0xFFFFFF);
+  constexpr Color kNotchTextMuted = rgbHex(0x8E8E93);
+  constexpr Color kNotchAccent = rgbHex(0xA6B5FF);
 
   // Row height derives from measured font metrics so fonts with oversized
   // declared line extents still fit the title + meta stack.
@@ -165,14 +175,74 @@ namespace {
     return meta;
   }
 
+  std::string imageEntryTitle(const ClipboardEntry& entry);
+
   std::string entryTitle(const ClipboardEntry& entry) {
     if (!entry.textPreview.empty()) {
       return entry.textPreview;
     }
     if (entry.isImage()) {
-      return i18n::tr("clipboard.entry.image");
+      return imageEntryTitle(entry);
     }
     return entry.dataMimeType.empty() ? i18n::tr("clipboard.entry.title") : entry.dataMimeType;
+  }
+
+  // Build a descriptive title for an image clipboard entry. Tries, in order:
+  //   1. The most recent screenshot file in XDG_PICTURES/Screenshots whose
+  //      mtime is close to entry.capturedAt -> "Image · <filename>"
+  //   2. Decoded PNG dimensions -> "Image · W×H"
+  //   3. Fallback -> "Image"
+  std::string imageEntryTitle(const ClipboardEntry& entry) {
+    // 1. Look for a recent screenshot file matching the capture timestamp.
+    const auto picturesDir = std::getenv("XDG_PICTURES_DIR");
+    std::filesystem::path screenshotsDir;
+    if (picturesDir != nullptr && !std::string(picturesDir).empty()) {
+      screenshotsDir = std::filesystem::path(picturesDir) / "Screenshots";
+    } else {
+      const char* home = std::getenv("HOME");
+      if (home != nullptr) {
+        screenshotsDir = std::filesystem::path(home) / "Pictures" / "Screenshots";
+      }
+    }
+
+    if (!screenshotsDir.empty() && std::filesystem::is_directory(screenshotsDir)) {
+      const auto captureTime = std::chrono::system_clock::to_time_t(entry.capturedAt);
+      std::filesystem::path bestMatch;
+      double bestDiff = std::numeric_limits<double>::max();
+      for (const auto& dirEntry : std::filesystem::directory_iterator(screenshotsDir)) {
+        if (!dirEntry.is_regular_file()) {
+          continue;
+        }
+        std::error_code ec;
+        auto ftime = std::filesystem::last_write_time(dirEntry, ec);
+        if (ec) {
+          continue;
+        }
+        auto ftimeSys = std::chrono::file_clock::to_sys(ftime);
+        auto ftimeT = std::chrono::system_clock::to_time_t(ftimeSys);
+        auto diff = std::difftime(captureTime, ftimeT);
+        if (diff < 0) diff = -diff;
+        // Match screenshots captured within 10 seconds of the clip.
+        if (diff <= 10.0 && diff < bestDiff) {
+          bestDiff = diff;
+          bestMatch = dirEntry.path();
+        }
+      }
+      if (!bestMatch.empty()) {
+        return std::string("Image · ") + bestMatch.filename().string();
+      }
+    }
+
+    // 2. Decode PNG dimensions from raw data.
+    if (!entry.data.empty()) {
+      auto decoded = decodeRasterImage(entry.data.data(), entry.data.size());
+      if (decoded.has_value() && decoded->width > 0 && decoded->height > 0) {
+        return "Image · " + std::to_string(decoded->width) + "×" + std::to_string(decoded->height);
+      }
+    }
+
+    // 3. Fallback.
+    return i18n::tr("clipboard.entry.image");
   }
 
   std::string previewTitle(const ClipboardEntry& entry) {
@@ -239,8 +309,10 @@ namespace {
 
   class ClipboardListRow final : public InputArea {
   public:
-    ClipboardListRow(float scale, AsyncTextureCache* asyncTextures, std::optional<ColorSpec> listItemBackground)
-        : m_scale(scale), m_asyncTextures(asyncTextures), m_listItemBackground(listItemBackground) {
+    ClipboardListRow(float scale, AsyncTextureCache* asyncTextures, std::optional<ColorSpec> listItemBackground,
+                     bool notchCompactMode = false)
+        : m_scale(scale), m_asyncTextures(asyncTextures), m_listItemBackground(listItemBackground),
+          m_notchCompactMode(notchCompactMode) {
       setVisible(false);
 
       addChild(
@@ -331,7 +403,38 @@ namespace {
               .configure = [](Glyph& glyph) { glyph.setHitTestVisible(false); },
           })
       );
+
+      // In compact notch mode, add inline copy / pin / trash buttons at the
+      // right of every row, plus a photo badge overlay on image thumbnails.
+      if (m_notchCompactMode) {
+        m_photoBadge = static_cast<Glyph*>(m_lead->addChild(
+            ui::glyph({
+                .glyph = "photo",
+                .glyphSize = 10.0F * scale,
+                .color = ColorSpec{.fixed = kNotchText},
+                .visible = false,
+                .participatesInLayout = false,
+                .configure = [](Glyph& glyph) { glyph.setHitTestVisible(false); },
+            })
+        ));
+
+        auto makeRowButton = [&](Button** out, std::string glyph, std::function<void()> onClick) {
+          *out = static_cast<Button*>(m_row->addChild(
+              makeCompactIconButton(out, std::move(glyph), ButtonVariant::Ghost, scale, std::move(onClick), true,
+                                    false)
+          ));
+          (*out)->setSize(26.0F * scale, 26.0F * scale);
+        };
+
+        makeRowButton(&m_copyBtn, "copy", [this] { if (onCopy) onCopy(); });
+        makeRowButton(&m_pinBtn, "pin", [this] { if (onPin) onPin(); });
+        makeRowButton(&m_trashBtn, "trash", [this] { if (onTrash) onTrash(); });
+      }
     }
+
+    void setOnCopy(std::function<void()> cb) { onCopy = std::move(cb); }
+    void setOnPin(std::function<void()> cb) { onPin = std::move(cb); }
+    void setOnTrash(std::function<void()> cb) { onTrash = std::move(cb); }
 
     void bind(
         Renderer& renderer, const ClipboardEntry& entry, std::size_t historyIndex, float width, float height,
@@ -360,6 +463,46 @@ namespace {
 
       if (m_glyph != nullptr) {
         m_glyph->setGlyph(m_isImage ? "photo" : "file-text");
+      }
+
+      // Photo corner badge on image thumbnails in compact mode.
+      if (m_photoBadge != nullptr) {
+        m_photoBadge->setVisible(m_notchCompactMode && m_isImage);
+        m_photoBadge->setParticipatesInLayout(m_notchCompactMode && m_isImage);
+      }
+
+      // Inline action buttons for compact mode: wire up callbacks capturing
+      // this row's history index so they can call into the clipboard service.
+      if (m_notchCompactMode) {
+        if (m_copyBtn != nullptr) {
+          m_copyBtn->setVisible(true);
+          m_copyBtn->setParticipatesInLayout(true);
+        }
+        if (m_pinBtn != nullptr) {
+          m_pinBtn->setVisible(true);
+          m_pinBtn->setParticipatesInLayout(true);
+          m_pinBtn->setGlyph(m_pinned ? "unpin" : "pin");
+          if (m_pinBtn->glyph() != nullptr) {
+            m_pinBtn->glyph()->setColor(ColorSpec{.fixed = m_pinned ? kNotchAccent : kNotchTextMuted});
+          }
+        }
+        if (m_trashBtn != nullptr) {
+          m_trashBtn->setVisible(true);
+          m_trashBtn->setParticipatesInLayout(true);
+        }
+      } else {
+        if (m_copyBtn != nullptr) {
+          m_copyBtn->setVisible(false);
+          m_copyBtn->setParticipatesInLayout(false);
+        }
+        if (m_pinBtn != nullptr) {
+          m_pinBtn->setVisible(false);
+          m_pinBtn->setParticipatesInLayout(false);
+        }
+        if (m_trashBtn != nullptr) {
+          m_trashBtn->setVisible(false);
+          m_trashBtn->setParticipatesInLayout(false);
+        }
       }
 
       Color parsedColor;
@@ -429,10 +572,50 @@ namespace {
       }
       if (m_title != nullptr && m_meta != nullptr) {
         const float pinW = m_pinned ? kListPinGlyphSize * m_scale + Style::spaceMd * m_scale : 0.0F;
-        const float textWidth =
+        float textWidth =
             std::max(0.0F, rowW - thumbPx - pinW - Style::spaceMd * m_scale - Style::spaceSm * m_scale * 2.0F);
+        // Reserve space on the right for the inline copy/pin/trash buttons in
+        // compact notch mode so long titles ellipsize before colliding with them.
+        if (m_notchCompactMode) {
+          const float btnPx = 26.0F * m_scale;
+          const float btnGap = 8.0F * m_scale;
+          textWidth -= 3.0F * btnPx + 2.0F * btnGap + Style::spaceSm * m_scale + 40.0F * m_scale;
+          textWidth = std::max(0.0F, textWidth);
+        }
         m_title->setMaxWidth(textWidth);
         m_meta->setMaxWidth(textWidth);
+      }
+
+      // Photo corner badge on image thumbnail (bottom-right corner).
+      if (m_photoBadge != nullptr && m_photoBadge->visible()) {
+        const float badgePx = 14.0F * m_scale;
+        m_photoBadge->setSize(badgePx, badgePx);
+        m_photoBadge->setPosition(thumbPx - badgePx + 2.0F * m_scale,
+                                  thumbPx - badgePx + 2.0F * m_scale);
+      }
+
+      // Inline action buttons on the right edge of the row (compact mode only).
+      if (m_notchCompactMode) {
+        const float btnPx = 26.0F * m_scale;
+        const float btnGap = 8.0F * m_scale;
+        float btnX = rowW - btnPx - Style::spaceSm * m_scale;
+        if (m_trashBtn != nullptr && m_trashBtn->visible()) {
+          m_trashBtn->setSize(btnPx, btnPx);
+          m_trashBtn->setPosition(btnX, (rowH - btnPx) * 0.5F);
+          m_trashBtn->updateInputArea();
+          btnX -= btnPx + btnGap;
+        }
+        if (m_pinBtn != nullptr && m_pinBtn->visible()) {
+          m_pinBtn->setSize(btnPx, btnPx);
+          m_pinBtn->setPosition(btnX, (rowH - btnPx) * 0.5F);
+          m_pinBtn->updateInputArea();
+          btnX -= btnPx + btnGap;
+        }
+        if (m_copyBtn != nullptr && m_copyBtn->visible()) {
+          m_copyBtn->setSize(btnPx, btnPx);
+          m_copyBtn->setPosition(btnX, (rowH - btnPx) * 0.5F);
+          m_copyBtn->updateInputArea();
+        }
       }
 
       InputArea::doLayout(renderer);
@@ -440,6 +623,37 @@ namespace {
 
     void applyVisualState() {
       if (m_background == nullptr || m_glyph == nullptr || m_title == nullptr || m_meta == nullptr) {
+        return;
+      }
+
+      if (m_notchCompactMode) {
+        // Jet-black notch styling for embedded clipboard tab.
+        if (m_selected) {
+          m_background->setFill(ColorSpec{.fixed = kNotchPill});
+        } else if (m_hovered) {
+          m_background->setFill(ColorSpec{.fixed = kNotchPill});
+        } else {
+          m_background->setFill(m_listItemBackground.value_or(ColorSpec{.fixed = kNotchCard}));
+        }
+        m_glyph->setColor(ColorSpec{.fixed = kNotchTextMuted});
+        m_title->setColor(ColorSpec{.fixed = kNotchText});
+        m_meta->setColor(ColorSpec{.fixed = kNotchTextMuted});
+        if (m_pinGlyph != nullptr) {
+          m_pinGlyph->setVisible(m_pinned);
+          m_pinGlyph->setParticipatesInLayout(m_pinned);
+          m_pinGlyph->setColor(ColorSpec{.fixed = m_pinned ? kNotchAccent : kNotchTextMuted});
+        }
+        // Inline button styling: copy (muted), pin (accent when pinned), trash (muted).
+        const bool active = m_selected || m_hovered;
+        if (m_copyBtn != nullptr && m_copyBtn->glyph() != nullptr) {
+          m_copyBtn->glyph()->setColor(ColorSpec{.fixed = active ? kNotchText : kNotchTextMuted});
+        }
+        if (m_pinBtn != nullptr && m_pinBtn->glyph() != nullptr) {
+          m_pinBtn->glyph()->setColor(ColorSpec{.fixed = m_pinned ? kNotchAccent : kNotchTextMuted});
+        }
+        if (m_trashBtn != nullptr && m_trashBtn->glyph() != nullptr) {
+          m_trashBtn->glyph()->setColor(ColorSpec{.fixed = active ? kNotchText : kNotchTextMuted});
+        }
         return;
       }
 
@@ -469,6 +683,7 @@ namespace {
     float m_scale = 1.0F;
     AsyncTextureCache* m_asyncTextures = nullptr;
     std::optional<ColorSpec> m_listItemBackground;
+    bool m_notchCompactMode = false;
     Box* m_background = nullptr;
     Flex* m_row = nullptr;
     Flex* m_lead = nullptr;
@@ -476,15 +691,22 @@ namespace {
     Glyph* m_glyph = nullptr;
     Box* m_colorSwatch = nullptr;
     Glyph* m_pinGlyph = nullptr;
+    Glyph* m_photoBadge = nullptr;
     Flex* m_textColumn = nullptr;
     Label* m_title = nullptr;
     Label* m_meta = nullptr;
+    Button* m_copyBtn = nullptr;
+    Button* m_pinBtn = nullptr;
+    Button* m_trashBtn = nullptr;
     std::size_t m_historyIndex = static_cast<std::size_t>(-1);
     bool m_selected = false;
     bool m_hovered = false;
     bool m_isImage = false;
     bool m_pinned = false;
     std::string m_imageSource;
+    std::function<void()> onCopy;
+    std::function<void()> onPin;
+    std::function<void()> onTrash;
   };
 
 } // namespace
@@ -493,10 +715,10 @@ class ClipboardListAdapter final : public VirtualGridAdapter {
 public:
   ClipboardListAdapter(
       float scale, ClipboardService* clipboard, AsyncTextureCache* asyncTextures,
-      std::optional<ColorSpec> listItemBackground
+      std::optional<ColorSpec> listItemBackground, bool notchCompactMode = false
   )
       : m_scale(scale), m_clipboard(clipboard), m_asyncTextures(asyncTextures),
-        m_listItemBackground(listItemBackground) {}
+        m_listItemBackground(listItemBackground), m_notchCompactMode(notchCompactMode) {}
 
   void setRenderer(Renderer* renderer) { m_renderer = renderer; }
   void setFilteredIndices(const std::vector<std::size_t>* indices) { m_filteredIndices = indices; }
@@ -505,7 +727,7 @@ public:
   std::size_t itemCount() const override { return m_filteredIndices == nullptr ? 0 : m_filteredIndices->size(); }
 
   [[nodiscard]] std::unique_ptr<Node> createTile() override {
-    return std::make_unique<ClipboardListRow>(m_scale, m_asyncTextures, m_listItemBackground);
+    return std::make_unique<ClipboardListRow>(m_scale, m_asyncTextures, m_listItemBackground, m_notchCompactMode);
   }
 
   void bindTile(Node& tile, std::size_t index, bool selected, bool hovered) override {
@@ -529,6 +751,28 @@ public:
         *m_renderer, history[historyIndex], historyIndex, row->width(), row->height(), selected, hovered && !selected,
         std::move(imageSource)
     );
+
+    // Wire up inline action button callbacks for compact mode.
+    if (m_notchCompactMode) {
+      row->setOnCopy([this, historyIndex]() {
+        if (m_clipboard != nullptr) {
+          const auto& h = m_clipboard->history();
+          if (historyIndex < h.size()) {
+            m_clipboard->copyEntry(h[historyIndex]);
+          }
+        }
+      });
+      row->setOnPin([this, historyIndex]() {
+        if (m_clipboard != nullptr) {
+          m_clipboard->setEntryPinned(historyIndex, !m_clipboard->history()[historyIndex].pinned);
+        }
+      });
+      row->setOnTrash([this, historyIndex]() {
+        if (m_clipboard != nullptr) {
+          m_clipboard->removeHistoryEntry(historyIndex);
+        }
+      });
+    }
   }
 
   void onActivate(std::size_t index) override {
@@ -542,6 +786,7 @@ private:
   ClipboardService* m_clipboard = nullptr;
   AsyncTextureCache* m_asyncTextures = nullptr;
   std::optional<ColorSpec> m_listItemBackground;
+  bool m_notchCompactMode = false;
   Renderer* m_renderer = nullptr;
   const std::vector<std::size_t>* m_filteredIndices = nullptr;
   std::function<void(std::size_t)> m_onActivate;
@@ -551,6 +796,16 @@ ClipboardPanel::ClipboardPanel(ClipboardService* clipboard, ConfigService* confi
     : m_clipboard(clipboard), m_config(config), m_asyncTextures(asyncTextures) {}
 
 ClipboardPanel::~ClipboardPanel() = default;
+
+void ClipboardPanel::setNotchCompactMode(bool compact) {
+  m_notchCompactMode = compact;
+}
+
+void ClipboardPanel::scrollBy(float delta) {
+  if (m_listGrid != nullptr) {
+    m_listGrid->scrollView().scrollBy(delta);
+  }
+}
 
 PanelPlacement ClipboardPanel::panelPlacement() const noexcept {
   return m_config != nullptr ? m_config->config().shell.panel.clipboardPlacement : PanelPlacement::Floating;
@@ -562,6 +817,151 @@ void ClipboardPanel::setActivateCallback(std::function<void(const ClipboardEntry
 
 void ClipboardPanel::create() {
   const float scale = contentScale();
+
+  if (m_notchCompactMode) {
+    // Compact single-column layout for embedding inside the Dynamic Notch's
+    // Clipboard tab (d.tabs[2]): full-width search + Clear row at top,
+    // full-width list grid below, no sidebar header, no preview pane.
+    auto rootLayout = ui::column({
+        .out = &m_rootLayout,
+        .align = FlexAlign::Stretch,
+        .gap = Style::spaceXs * scale,
+    });
+
+    auto focusArea = ui::inputArea({});
+    focusArea->setFocusable(true);
+    focusArea->setTabStop(false);
+    focusArea->setVisible(false);
+    focusArea->setOnKeyDown([this](const InputArea::KeyData& key) {
+      if (key.pressed) { handleKeyEvent(key.sym, key.modifiers); }
+    });
+    m_focusArea = static_cast<InputArea*>(rootLayout->addChild(std::move(focusArea)));
+
+    // Top search & Clear row: full-width filter input + Clear button.
+    auto searchRow = ui::row({
+        .align = FlexAlign::Center,
+        .gap = Style::spaceXs * scale,
+    });
+
+    auto filterInput = ui::input({
+        .out = &m_filterInput,
+        .placeholder = i18n::tr("clipboard.filter-placeholder"),
+        .fontSize = Style::fontSizeCaption * scale,
+        .controlHeight = Style::controlHeightSm * scale,
+        .horizontalPadding = Style::spaceMd * scale,
+        .clearButtonEnabled = true,
+        .surfaceOpacity = panelCardOpacity(),
+        .width = 876.0F * scale,
+        .height = 32.0F * scale,
+        .flexGrow = 1.0F,
+        .onChange = [this](const std::string& text) { onFilterChanged(text); },
+        .onSubmit = [this](const std::string& /*text*/) { activateSelected(); },
+        .onKeyEvent = [this](std::uint32_t sym, std::uint32_t modifiers) { return handleKeyEvent(sym, modifiers); },
+    });
+    searchRow->addChild(std::move(filterInput));
+
+    m_clearHistoryButton = static_cast<Button*>(searchRow->addChild(
+        makeCompactIconButton(&m_clearHistoryButton, "trash", ButtonVariant::Ghost, scale, [this] {
+          requestClearUnpinnedHistory();
+        })
+    ));
+    m_clearHistoryButton->setGlyph("trash");
+    m_clearHistoryButton->setSize(68.0F * scale, 36.0F * scale);
+
+    rootLayout->addChild(std::move(searchRow));
+
+    // Clear confirmation panel.
+    auto clearConfirmPanel = makeInlineConfirmPanel(&m_clearConfirmPanel, scale);
+    clearConfirmPanel->addChild(
+        ui::label({
+            .text = i18n::tr("clipboard.confirm.clear-title"),
+            .fontSize = Style::fontSizeBody * scale,
+            .fontWeight = FontWeight::Bold,
+            .color = colorSpecFromRole(ColorRole::OnErrorContainer),
+        })
+    );
+    clearConfirmPanel->addChild(
+        ui::label({
+            .out = &m_clearConfirmDesc,
+            .text = i18n::tr("clipboard.confirm.clear-desc"),
+            .fontSize = Style::fontSizeCaption * scale,
+            .color = colorSpecFromRole(ColorRole::OnErrorContainer),
+        })
+    );
+    clearConfirmPanel->addChild(
+        ui::row(
+            {.align = FlexAlign::Center, .gap = Style::spaceSm * scale}, ui::spacer(),
+            makeConfirmButton(
+                nullptr, i18n::tr("common.actions.cancel"), ButtonVariant::Ghost, scale,
+                [this] {
+                  resetClearConfirmation();
+                  updateListState();
+                  PanelManager::instance().refresh();
+                }
+            ),
+            makeConfirmButton(
+                &m_clearKeepPinnedButton, i18n::tr("clipboard.actions.keep-pinned"), ButtonVariant::Default, scale,
+                [this] { clearUnpinnedHistory(); }
+            ),
+            makeConfirmButton(
+                nullptr, i18n::tr("clipboard.actions.clear-all"), ButtonVariant::Destructive, scale,
+                [this] { clearAllHistory(); }, "trash"
+            )
+        )
+    );
+    rootLayout->addChild(std::move(clearConfirmPanel));
+
+    const bool listItemBackground = m_config != nullptr && m_config->config().shell.panel.listItemBackground;
+    m_listAdapter = std::make_unique<ClipboardListAdapter>(
+        scale, m_clipboard, m_asyncTextures,
+        listItemBackground ? std::optional(colorSpecFromRole(ColorRole::SurfaceContainer, panelCardOpacity()))
+                           : std::nullopt,
+        true // notchCompactMode -> jet-black row styling
+    );
+    m_listAdapter->setFilteredIndices(&m_filteredIndices);
+    m_listAdapter->setOnActivate([this](std::size_t index) {
+      if (m_selectedIndex == index) {
+        activateSelected();
+        return;
+      }
+      selectIndex(index);
+    });
+
+    rootLayout->addChild(
+        ui::virtualGridView({
+            .out = &m_listGrid,
+            .contentScale = scale,
+            .columns = 1,
+            .cellHeight = kRowHeightEstimate * scale,
+            .squareCells = false,
+            .columnGap = 0.0F,
+            .rowGap = Style::spaceXs * scale,
+            .overscanRows = kListOverscanRows,
+            .itemCursorShape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
+            .scrollbarVisible = true,
+            .adapter = m_listAdapter.get(),
+            .flexGrow = 1.0F,
+        })
+    );
+
+    rootLayout->addChild(
+        ui::label({
+            .out = &m_listEmptyLabel,
+            .fontSize = Style::fontSizeCaption * scale,
+            .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
+            .visible = false,
+            .participatesInLayout = false,
+        })
+    );
+
+    setRoot(std::move(rootLayout));
+    if (m_animations != nullptr) {
+      root()->setAnimationManager(m_animations);
+    }
+    schedulePreviewPayloadRefresh(false);
+    return;
+  }
+
   auto rootLayout = ui::column({
       .out = &m_rootLayout,
       .align = FlexAlign::Stretch,
@@ -826,11 +1226,7 @@ void ClipboardPanel::create() {
 }
 
 void ClipboardPanel::doLayout(Renderer& renderer, float width, float height) {
-  if (m_rootLayout == nullptr
-      || m_sidebar == nullptr
-      || m_previewCard == nullptr
-      || m_listGrid == nullptr
-      || m_previewScrollView == nullptr) {
+  if (m_rootLayout == nullptr || m_listGrid == nullptr) {
     return;
   }
 
@@ -850,22 +1246,21 @@ void ClipboardPanel::doLayout(Renderer& renderer, float width, float height) {
     m_listGrid->setCellHeight(rowHeight);
   }
 
-  // Flex layout handles all sizing: sidebar title is measured automatically,
-  // listGrid fills remaining sidebar height (flexGrow), preview fills
-  // remaining root width (flexGrow), previewScroll fills remaining preview
-  // height (flexGrow). Stretch alignment propagates cross-axis sizes.
   m_rootLayout->setSize(width, height);
   m_rootLayout->layout(renderer);
 
-  bool relayoutNeeded = false;
-  const float previewScrollH = m_previewScrollView->height();
-  if (m_lastPreviewWidth != m_previewScrollView->contentViewportWidth() || m_lastPreviewHeight != previewScrollH) {
-    rebuildPreview(renderer, m_previewScrollView->contentViewportWidth(), previewScrollH);
-    relayoutNeeded = true;
-  }
-
-  if (relayoutNeeded) {
-    m_rootLayout->layout(renderer);
+  if (!m_notchCompactMode) {
+    bool relayoutNeeded = false;
+    if (m_previewScrollView != nullptr) {
+      const float previewScrollH = m_previewScrollView->height();
+      if (m_lastPreviewWidth != m_previewScrollView->contentViewportWidth() || m_lastPreviewHeight != previewScrollH) {
+        rebuildPreview(renderer, m_previewScrollView->contentViewportWidth(), previewScrollH);
+        relayoutNeeded = true;
+      }
+    }
+    if (relayoutNeeded) {
+      m_rootLayout->layout(renderer);
+    }
   }
 
   if (m_pendingScrollToSelected) {
@@ -875,7 +1270,9 @@ void ClipboardPanel::doLayout(Renderer& renderer, float width, float height) {
 }
 
 void ClipboardPanel::doUpdate(Renderer& renderer) {
-  updatePreviewActions();
+  if (!m_notchCompactMode) {
+    updatePreviewActions();
+  }
 
   if (m_clipboard == nullptr || m_lastWidth <= 0.0F) {
     return;
@@ -902,11 +1299,13 @@ void ClipboardPanel::doUpdate(Renderer& renderer) {
       );
     }
 
-    schedulePreviewPayloadRefresh(false);
-    const float previewWidth =
-        m_previewScrollView != nullptr ? m_previewScrollView->contentViewportWidth() : m_lastWidth;
-    const float previewHeight = m_previewScrollView != nullptr ? m_previewScrollView->height() : m_lastHeight;
-    rebuildPreview(renderer, previewWidth, previewHeight);
+    if (!m_notchCompactMode) {
+      schedulePreviewPayloadRefresh(false);
+      const float previewWidth =
+          m_previewScrollView != nullptr ? m_previewScrollView->contentViewportWidth() : m_lastWidth;
+      const float previewHeight = m_previewScrollView != nullptr ? m_previewScrollView->height() : m_lastHeight;
+      rebuildPreview(renderer, previewWidth, previewHeight);
+    }
   }
 }
 
@@ -934,7 +1333,9 @@ void ClipboardPanel::onOpen(std::string_view /*context*/) {
     m_listGrid->scrollView().setScrollOffset(0.0F);
   }
   m_lastChangeSerial = m_clipboard != nullptr ? m_clipboard->changeSerial() : 0;
-  schedulePreviewPayloadRefresh(false);
+  if (!m_notchCompactMode) {
+    schedulePreviewPayloadRefresh(false);
+  }
 }
 
 void ClipboardPanel::onClose() {

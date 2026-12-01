@@ -20,6 +20,7 @@
 #include <vector>
 
 struct wl_compositor;
+struct wl_data_device_manager;
 struct wl_display;
 struct wl_output;
 struct wl_registry;
@@ -134,6 +135,7 @@ public:
   void setOutputChangeCallback(ChangeCallback callback);
   void setOutputLifecycleCallbacks(std::function<void(wl_output*)> added, std::function<void(wl_output*)> removed);
   void setPointerEventCallback(WaylandSeat::PointerEventCallback callback);
+  void setDataDeviceEventCallback(WaylandSeat::DataDeviceEventCallback callback);
   void setKeyboardEventCallback(WaylandSeat::KeyboardEventCallback callback);
   // Application observer, independent of TextInputService registration. Seat queries and
   // serials are updated first, then text-input focus, then this callback.
@@ -189,6 +191,7 @@ public:
   wl_compositor* compositor() const noexcept;
   wl_seat* seat() const noexcept;
   wl_pointer* pointer() const noexcept;
+  wl_data_device_manager* dataDeviceManager() const noexcept;
   wl_shm* shm() const noexcept;
   wl_subcompositor* subcompositor() const noexcept;
   xdg_wm_base* xdgWmBase() const noexcept;
@@ -251,6 +254,7 @@ private:
   wl_registry* m_registry = nullptr;
   wl_compositor* m_compositor = nullptr;
   wl_seat* m_seat = nullptr;
+  wl_data_device_manager* m_dataDeviceManager = nullptr;
   wl_shm* m_shm = nullptr;
   wl_subcompositor* m_subcompositor = nullptr;
   zxdg_output_manager_v1* m_xdgOutputManager = nullptr;

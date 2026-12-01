@@ -203,6 +203,11 @@ struct BarConfig {
   std::int32_t radiusBottomLeft = static_cast<std::int32_t>(Style::radiusXl);
   std::int32_t radiusBottomRight = static_cast<std::int32_t>(Style::radiusXl);
   bool concaveEdgeCorners = true;
+  // Dynamic notch mode: the bar surface springs between a collapsed pill and an
+  // expanded panel instead of rendering the normal widget sections.
+  bool dynamicNotch = true;
+  // Hover expands the notch; click toggles regardless. Ignored when dynamicNotch is false.
+  bool notchHoverExpand = true;
   // Inset from each end of the bar along its main axis. ConfigService::resolveForOutput turns a percentage
   // into pixels of the output's main axis, so per-output configs always hold pixels.
   LengthSpec marginEnds = LengthSpec::fromPixels(100);

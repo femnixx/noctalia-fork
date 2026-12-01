@@ -452,6 +452,53 @@ void MprisService::refreshPlayerPosition(const std::string& busName, bool notify
   }
 }
 
+void MprisService::refreshPlayerMetadata(const std::string& busName) {
+  const auto proxyIt = m_playerProxies.find(busName);
+  if (proxyIt == m_playerProxies.end() || !m_players.contains(busName)) {
+    return;
+  }
+  const MprisPlayerInfo existing = m_players.at(busName);
+  const std::weak_ptr<void> aliveGuard = m_aliveGuard;
+  try {
+    proxyIt->second->callMethodAsync("Get")
+        .onInterface(kPropertiesInterface)
+        .withArguments(std::string{kMprisPlayerInterface}, std::string{"Metadata"})
+        .uponReplyInvoke([this, aliveGuard, busName, existing](
+            std::optional<sdbus::Error> err, const sdbus::Variant& value) {
+          if (aliveGuard.expired()) {
+            return;
+          }
+          if (err.has_value()) {
+            kLog.warn("metadata refresh failed name={} err={}", busName, err->what());
+            return;
+          }
+          std::map<std::string, sdbus::Variant> metadata;
+          try {
+            metadata = value.get<std::map<std::string, sdbus::Variant>>();
+          } catch (const sdbus::Error&) {
+            return;
+          }
+          MprisPlayerInfo info = existing;
+          info.trackId = normalizeTrackId(get_object_path_from_variant(metadata, "mpris:trackid"));
+          info.artists = normalizeArtists(get_string_array_from_variant(metadata, "xesam:artist"));
+          info.title = get_string_from_variant(metadata, "xesam:title");
+          info.album = get_string_from_variant(metadata, "xesam:album");
+          info.sourceUrl = get_string_from_variant(metadata, "xesam:url");
+          info.artUrl = get_string_from_variant(metadata, "mpris:artUrl");
+          info.lengthUs = sanitizeLengthUs(get_int64_from_variant(metadata, "mpris:length"));
+          DeferredCall::callLater(
+              [this, aliveGuard, busName, info]() {
+                if (aliveGuard.expired()) {
+                  return;
+                }
+                applyPlayerSnapshot(busName, info, false, false);
+              });
+        });
+  } catch (const sdbus::Error& e) {
+    kLog.warn("metadata refresh dispatch failed name={} err={}", busName, e.what());
+  }
+}
+
 bool MprisService::shouldRetryPropertiesRefresh(const std::string& busName) const {
   const auto failureIt = m_playerPropertiesFailures.find(busName);
   return failureIt == m_playerPropertiesFailures.end() || failureIt->second < kPlayerPropertiesFailureThreshold;

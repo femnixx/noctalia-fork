@@ -33,6 +33,8 @@ class ScrollView;
 class Input;
 class ScrollViewState;
 class Image;
+class VirtualGridView;
+class VirtualGridAdapter;
 
 struct BarCapsuleRun {
   Node* shell = nullptr;
@@ -232,28 +234,16 @@ struct NotchDashboard {
   std::string shelfPendingClickFile;
 
   // Tab 5 — Notes
-  Input* notesQuickInput = nullptr;   // top quick-note input bar
-  Node* notesInputPill = nullptr;     // pill container for the input bar
-  Node* notesListContainer = nullptr; // scrollable notes list container node
-  Label* notesEmptyLabel = nullptr;   // "No notes yet..." empty-state label
+  Input* notesQuickInput = nullptr;         // top quick-note input bar
+  Node* notesInputPill = nullptr;           // pill container for the input bar
+  Flex* notesListContainer = nullptr;       // flex container for the notes list
+  VirtualGridView* notesGrid = nullptr;     // VirtualGridView for smooth scrolling
+  VirtualGridAdapter* notesAdapter = nullptr; // adapter for VirtualGridView
+  Label* notesEmptyLabel = nullptr;         // "No notes yet..." empty-state label
   std::vector<std::pair<std::string, std::string>> notesEntries; // (text, timestamp) pairs
-  std::vector<bool> notesPinned;      // parallel pinned flag per entry
-  int notesScrollIndex = 0;           // vertical scroll index for notes list
-  float notesScrollY = 0.0F;          // smooth pixel scroll offset for notes list
-  Box* notesScrollbarThumb = nullptr; // slim right scrollbar thumb (when totalNotes > 3)
-  std::string notesSnapshotHash;      // rebuild signature
-  // Reusable note card slot for scroll-optimized rendering (4 fixed slots).
-  struct NoteSlot {
-    Box* card = nullptr;
-    Glyph* icon = nullptr;
-    Label* title = nullptr;
-    Label* timestamp = nullptr;
-    Flex* copyBtn = nullptr;
-    Flex* trashBtn = nullptr;
-    Box* togglePill = nullptr;
-    InputArea* toggleArea = nullptr;
-  };
-  std::vector<NoteSlot> noteSlots; // 4 fixed reusable slots
+  std::vector<bool> notesPinned;            // parallel pinned flag per entry
+  float notesScrollY = 0.0F;                // smooth pixel scroll offset for notes list
+  std::string notesSnapshotHash;            // rebuild signature
 
   // Tab 6 — Calendar
   int calYear = 0;
@@ -281,21 +271,21 @@ struct NotchDashboard {
   Flex* soundSinkPill = nullptr;          // output sink selector pill (box+label+chevron)
   Label* soundSinkName = nullptr;         // active sink name inside the pill
   Glyph* soundSinkChevronGlyph = nullptr; // chevron-down inside the pill
-  Flex* soundMasterMuteBtn = nullptr;     // 30x30 hover button (volume / volume-off)
+  Flex* soundMasterMuteBtn = nullptr;     // 32x32 hover button (volume / volume-off)
   Glyph* soundMasterMuteGlyph = nullptr;
   Slider* soundMasterVolume = nullptr;
   Label* soundMasterPct = nullptr;
   Flex* soundSourcePill = nullptr;        // input source selector pill (box+label+chevron)
-  Label* soundSourceName = nullptr;       // active source name inside the pill
-  Glyph* soundSourceChevronGlyph = nullptr; // chevron-down inside the pill
-  Flex* soundMicMuteBtn = nullptr;        // 30x30 hover button (microphone / microphone-off)
+  Flex* soundMicMuteBtn = nullptr;        // 32x32 hover button (microphone / microphone-off)
   Glyph* soundMicMuteGlyph = nullptr;
-  Slider* soundMicVolume = nullptr;
-  Label* soundMicPct = nullptr;
+  Flex* soundSettingsBtn = nullptr;       // 32x32 settings gear → Control Center audio panel
   Node* soundStreamList = nullptr;        // container for per-app stream rows
+  Node* soundAppsViewport = nullptr;      // clipped viewport for per-app stream rows
   std::vector<Node*> soundStreamRows;
+  std::vector<Slider*> soundStreamSliders; // tracked per-app sliders (drag capture guard)
   std::string soundStreamSnapshotHash;
   int soundStreamScrollIndex = 0;         // wheel-scroll offset for >3 streams
+  float soundAppsScrollY = 0.0F;          // persistent smooth scroll offset for app list
   Label* soundEmptyLabel = nullptr;       // "No active audio applications" label
 
   // Tab 9 — Bluetooth Devices

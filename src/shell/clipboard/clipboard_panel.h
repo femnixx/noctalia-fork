@@ -43,6 +43,14 @@ public:
   InputArea* initialFocusArea() const override;
   PanelPlacement panelPlacement() const noexcept override;
 
+  // Compact single-column layout for embedding inside the Dynamic Notch's
+  // Clipboard tab (d.tabs[2]): hides the preview pane and sidebar header,
+  // makes search + list full-width, and styles rows with jet-black tokens.
+  void setNotchCompactMode(bool compact);
+  // Forward pointer wheel/scroll delta to the native VirtualGridView scroll
+  // so scrolling works anywhere over the clipboard list.
+  void scrollBy(float delta);
+
 private:
   void doLayout(Renderer& renderer, float width, float height) override;
   void doUpdate(Renderer& renderer) override;
@@ -123,4 +131,5 @@ private:
   float m_lastPreviewHeight = -1.0F;
   float m_listRowHeight = 0.0F;
   bool m_pendingScrollToSelected = false;
+  bool m_notchCompactMode = false;
 };

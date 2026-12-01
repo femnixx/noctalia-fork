@@ -68,6 +68,8 @@ public:
   std::vector<MprisPlayerInfo> listPlayers() const;
   std::optional<MprisPlayerInfo> activePlayer() const;
   void refreshPlayers();
+  void refreshPlayerPosition(const std::string& busName, bool notifyChange);
+  void refreshPlayerMetadata(const std::string& busName);
   void registerIpc(IpcService& ipc);
 
   bool playPause(const std::string& busName);
@@ -113,6 +115,7 @@ public:
   std::optional<std::string> pinnedPlayerPreference() const;
   const std::vector<std::string>& preferredPlayers() const noexcept;
   const std::vector<std::string>& blacklist() const noexcept;
+  std::int64_t projectedPositionUs(const MprisPlayerInfo& player) const;
 
 private:
   void registerControlApi();
@@ -136,7 +139,6 @@ private:
   void schedulePositionRefreshRetry(
       const std::string& busName, std::chrono::milliseconds fallback, bool usePropertiesBackoff
   );
-  void refreshPlayerPosition(const std::string& busName, bool notifyChange);
   void applyPositionSample(const std::string& busName, int64_t rawPositionUs, bool notifyChange);
   void clearPlayerState(const std::string& busName);
   void removePlayer(const std::string& busName);
@@ -146,7 +148,6 @@ private:
       const std::map<std::string, sdbus::Variant>& playerProps
   ) const;
   MprisPlayerInfo projectedPlayerInfo(const MprisPlayerInfo& player) const;
-  std::int64_t projectedPositionUs(const MprisPlayerInfo& player) const;
   std::optional<std::string> chooseActivePlayer() const;
   bool cycleActivePlayer(int direction);
   bool isBlacklisted(const MprisPlayerInfo& player) const;

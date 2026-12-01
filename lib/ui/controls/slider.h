@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ui/controls/flex.h"
+#include "ui/palette.h"
 #include "ui/style.h"
 
 #include <functional>
@@ -20,6 +21,8 @@ public:
   void setThumbSize(float size);
   void setControlHeight(float height);
   void setWheelAdjustEnabled(bool enabled);
+  void setFillColor(const ColorSpec& color);
+  void setTrackColor(const ColorSpec& color);
   void setOnValueChanged(std::function<void(double)> callback);
   void setOnDragEnd(std::function<void()> callback);
 
@@ -56,4 +59,6 @@ private:
   float m_trackHeight = Style::sliderTrackHeight;
   float m_thumbSizePx = Style::sliderThumbSize;
   float m_controlHeightPx = Style::controlHeight;
+  std::optional<ColorSpec> m_fillColor;
+  std::optional<ColorSpec> m_trackColor;
 };

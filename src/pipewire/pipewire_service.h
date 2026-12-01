@@ -57,6 +57,7 @@ struct AudioState {
   std::vector<AudioNode> sinks;
   std::vector<AudioNode> sources;
   std::vector<AudioNode> programOutputs; // "Stream/Output/Audio" (application playback streams)
+  std::vector<AudioNode> sourceOutputs;  // "Stream/Input/Audio" (application recording/mic streams)
   std::uint32_t defaultSinkId = 0;
   std::uint32_t defaultSourceId = 0;
 
@@ -135,6 +136,8 @@ public:
   // Program/application streams (PipeWire "Stream/*/Audio")
   void setProgramOutputVolume(std::uint32_t id, float volume);
   void setProgramOutputMuted(std::uint32_t id, bool muted);
+  void setSourceOutputVolume(std::uint32_t id, float volume);
+  void setSourceOutputMuted(std::uint32_t id, bool muted);
   void moveProgramOutput(std::uint32_t programStreamId, std::uint32_t targetSinkId);
 
   // Registers audio-related IPC commands (set/raise/lower-volume, mute, set/raise/lower-mic-volume, mute-mic).

@@ -2,6 +2,7 @@
 
 #include "config/config_service.h"
 #include "core/log.h"
+#include "render/core/color.h"
 #include "shell/panel/panel_manager.h"
 #include "ui/builders.h"
 #include "ui/controls/button.h"
@@ -168,14 +169,14 @@ void TabStripPanel::buildHomeTab(Flex& container) {
       .text = "Home",
       .fontSize = Style::fontSizeTitle * scale,
       .fontWeight = FontWeight::Bold,
-      .color = ColorSpec(Color::white()),
+      .color = ColorSpec{.fixed = rgbHex(0xFFFFFF)},
   });
   container.addChild(std::move(title));
 
   auto subtitle = ui::label({
       .text = "No tabs configured yet",
       .fontSize = Style::fontSizeBody * scale,
-      .color = ColorSpec(Color::fromHex("#9a9aa0")),
+      .color = ColorSpec{.fixed = hex("#9a9aa0")},
   });
   container.addChild(std::move(subtitle));
 }
@@ -187,14 +188,14 @@ void TabStripPanel::buildMusicTab(Flex& container) {
       .text = "Music",
       .fontSize = Style::fontSizeTitle * scale,
       .fontWeight = FontWeight::Bold,
-      .color = ColorSpec(Color::white()),
+      .color = ColorSpec{.fixed = rgbHex(0xFFFFFF)},
   });
   container.addChild(std::move(title));
 
   auto subtitle = ui::label({
       .text = "No music playing",
       .fontSize = Style::fontSizeBody * scale,
-      .color = ColorSpec(Color::fromHex("#9a9aa0")),
+      .color = ColorSpec{.fixed = hex("#9a9aa0")},
   });
   container.addChild(std::move(subtitle));
 }
@@ -206,14 +207,14 @@ void TabStripPanel::buildClipboardTab(Flex& container) {
       .text = "Clipboard",
       .fontSize = Style::fontSizeTitle * scale,
       .fontWeight = FontWeight::Bold,
-      .color = ColorSpec(Color::white()),
+      .color = ColorSpec{.fixed = rgbHex(0xFFFFFF)},
   });
   container.addChild(std::move(title));
 
   auto subtitle = ui::label({
       .text = "No clipboard items",
       .fontSize = Style::fontSizeBody * scale,
-      .color = ColorSpec(Color::fromHex("#9a9aa0")),
+      .color = ColorSpec{.fixed = hex("#9a9aa0")},
   });
   container.addChild(std::move(subtitle));
 }
@@ -225,14 +226,14 @@ void TabStripPanel::buildAlertsTab(Flex& container) {
       .text = "Alerts",
       .fontSize = Style::fontSizeTitle * scale,
       .fontWeight = FontWeight::Bold,
-      .color = ColorSpec(Color::white()),
+      .color = ColorSpec{.fixed = rgbHex(0xFFFFFF)},
   });
   container.addChild(std::move(title));
 
   auto subtitle = ui::label({
       .text = "No alerts",
       .fontSize = Style::fontSizeBody * scale,
-      .color = ColorSpec(Color::fromHex("#9a9aa0")),
+      .color = ColorSpec{.fixed = hex("#9a9aa0")},
   });
   container.addChild(std::move(subtitle));
 }
@@ -244,14 +245,14 @@ void TabStripPanel::buildShelfTab(Flex& container) {
       .text = "Shelf",
       .fontSize = Style::fontSizeTitle * scale,
       .fontWeight = FontWeight::Bold,
-      .color = ColorSpec(Color::white()),
+      .color = ColorSpec{.fixed = rgbHex(0xFFFFFF)},
   });
   container.addChild(std::move(title));
 
   auto subtitle = ui::label({
       .text = "Drag files here to stage",
       .fontSize = Style::fontSizeBody * scale,
-      .color = ColorSpec(Color::fromHex("#9a9aa0")),
+      .color = ColorSpec{.fixed = hex("#9a9aa0")},
   });
   container.addChild(std::move(subtitle));
 }
@@ -263,14 +264,14 @@ void TabStripPanel::buildNotesTab(Flex& container) {
       .text = "Notes",
       .fontSize = Style::fontSizeTitle * scale,
       .fontWeight = FontWeight::Bold,
-      .color = ColorSpec(Color::white()),
+      .color = ColorSpec{.fixed = rgbHex(0xFFFFFF)},
   });
   container.addChild(std::move(title));
 
   auto subtitle = ui::label({
       .text = "Jot something down...",
       .fontSize = Style::fontSizeBody * scale,
-      .color = ColorSpec(Color::fromHex("#9a9aa0")),
+      .color = ColorSpec{.fixed = hex("#9a9aa0")},
   });
   container.addChild(std::move(subtitle));
 }
@@ -282,14 +283,14 @@ void TabStripPanel::buildControlsTab(Flex& container) {
       .text = "Controls",
       .fontSize = Style::fontSizeTitle * scale,
       .fontWeight = FontWeight::Bold,
-      .color = ColorSpec(Color::white()),
+      .color = ColorSpec{.fixed = rgbHex(0xFFFFFF)},
   });
   container.addChild(std::move(title));
 
   auto subtitle = ui::label({
       .text = "Audio output, input, and per-app volumes",
       .fontSize = Style::fontSizeBody * scale,
-      .color = ColorSpec(Color::fromHex("#9a9aa0")),
+      .color = ColorSpec{.fixed = hex("#9a9aa0")},
   });
   container.addChild(std::move(subtitle));
 }
@@ -301,14 +302,14 @@ void TabStripPanel::buildBluetoothTab(Flex& container) {
       .text = "Bluetooth",
       .fontSize = Style::fontSizeTitle * scale,
       .fontWeight = FontWeight::Bold,
-      .color = ColorSpec(Color::white()),
+      .color = ColorSpec{.fixed = rgbHex(0xFFFFFF)},
   });
   container.addChild(std::move(title));
 
   auto subtitle = ui::label({
       .text = "No Bluetooth devices",
       .fontSize = Style::fontSizeBody * scale,
-      .color = ColorSpec(Color::fromHex("#9a9aa0")),
+      .color = ColorSpec{.fixed = hex("#9a9aa0")},
   });
   container.addChild(std::move(subtitle));
 }
@@ -321,16 +322,20 @@ float TabStripPanel::preferredHeight() const {
   return scaled(520.0F);
 }
 
-PanelPlacement TabStripPanel::panelPlacement() const noexcept {
-  return PanelPlacement::Floating;
-}
-
 void TabStripPanel::doLayout(Renderer& renderer, float width, float height) {
-  Panel::doLayout(renderer, width, height);
+  (void)renderer;
+  (void)width;
+  (void)height;
 }
 
 void TabStripPanel::doUpdate(Renderer& renderer) {
-  Panel::doUpdate(renderer);
+  (void)renderer;
 }
+
+void TabStripPanel::onOpen(std::string_view context) {
+  (void)context;
+}
+
+void TabStripPanel::onClose() {}
 
 } // namespace tabstrip

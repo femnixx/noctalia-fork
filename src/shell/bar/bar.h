@@ -171,9 +171,10 @@ private:
   Glyph* notchHoverIcon(BarInstance& instance, Node* parent, float x, float y, float size,
                         const std::string& glyphName, Color color, std::function<void()> onClick,
                         Box** outPill = nullptr, InputArea** outArea = nullptr);
-  std::unique_ptr<Flex> makeHoverButton(BarInstance& instance, const std::string& glyphName,
-                                        Glyph** outGlyph, std::function<void()> onClick,
-                                        float btn = 44.0F, float glyphSize = 24.0F);
+std::unique_ptr<Flex> makeHoverButton(BarInstance& instance, const std::string& glyphName,
+                                      Glyph** outGlyph, std::function<void()> onClick,
+                                      float btn = 44.0F, float glyphSize = 24.0F,
+                                      std::function<void(const InputArea::PointerData&)> onRightClick = nullptr);
   void buildNotchTabMusic(BarInstance& instance);
   void buildNotchTabClipboard(BarInstance& instance);
   void buildNotchTabAlerts(BarInstance& instance);

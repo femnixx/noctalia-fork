@@ -775,6 +775,19 @@ namespace {
     return true;
   }
 
+  bool isProgramInputNode(const PipeWireService::NodeData& nd) {
+    // Recording/mic streams: Stream/Input/Audio with client/app identity (Discord, OBS, etc.).
+    // These appear in pavucontrol's "Recording" tab. Unlike playback streams they don't pin
+    // a sink; we show any input stream that has a meaningful application identity.
+    if (!nd.mediaClass.contains("Stream/Input/Audio") || !nd.streamClassificationReady) {
+      return false;
+    }
+    if (!nd.linkGroup.empty() || nd.nodePassive) {
+      return false;
+    }
+    return true;
+  }
+
 } // namespace
 
 PipeWireService::PipeWireService() {
@@ -2047,6 +2060,8 @@ void PipeWireService::rebuildState() {
       next.sources.push_back(std::move(node));
     } else if (isProgramOutputNode(*nd)) {
       next.programOutputs.push_back(std::move(node));
+    } else if (isProgramInputNode(*nd)) {
+      next.sourceOutputs.push_back(std::move(node));
     }
   }
 
@@ -2102,6 +2117,7 @@ void PipeWireService::rebuildState() {
   std::ranges::sort(next.sinks, {}, &AudioNode::id);
   std::ranges::sort(next.sources, {}, &AudioNode::id);
   std::ranges::sort(next.programOutputs, {}, &AudioNode::id);
+  std::ranges::sort(next.sourceOutputs, {}, &AudioNode::id);
   std::ranges::sort(nextPrivacy.captures, {}, [](const PrivacyCapture& capture) {
     return std::tie(capture.kind, capture.appName, capture.nodeId);
   });
@@ -2427,6 +2443,8 @@ void PipeWireService::setDefaultSource(std::uint32_t id) { setDefaultNode(id, "d
 
 void PipeWireService::setProgramOutputVolume(std::uint32_t id, float volume) { setNodeVolume(id, volume); }
 void PipeWireService::setProgramOutputMuted(std::uint32_t id, bool muted) { setNodeMuted(id, muted); }
+void PipeWireService::setSourceOutputVolume(std::uint32_t id, float volume) { setNodeVolume(id, volume); }
+void PipeWireService::setSourceOutputMuted(std::uint32_t id, bool muted) { setNodeMuted(id, muted); }
 
 void PipeWireService::setDefaultNode(std::uint32_t id, const char* key) {
   const auto it = m_nodes.find(id);

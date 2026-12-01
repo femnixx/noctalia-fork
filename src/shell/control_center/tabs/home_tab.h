@@ -147,6 +147,7 @@ private:
   Label* m_mediaStatus = nullptr;
   Label* m_mediaProgress = nullptr;
   Flex* m_mediaArtSlot = nullptr;
+  Flex* m_mediaTextPill = nullptr;
   Glyph* m_mediaArtFallback = nullptr;
   Image* m_mediaArt = nullptr;
   std::string m_loadedMediaArtUrl;

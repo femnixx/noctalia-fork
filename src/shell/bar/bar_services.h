@@ -1,5 +1,6 @@
 #pragma once
 
+class AsyncTextureCache;
 class BluetoothService;
 class BrightnessService;
 class ClipboardService;
@@ -36,6 +37,7 @@ namespace scripting {
 struct BarServices {
   CompositorPlatform& platform;
   ConfigService& config;
+  AsyncTextureCache* asyncTextures = nullptr;
   NotificationManager* notifications = nullptr;
   TrayService* tray = nullptr;
   PipeWireService* audio = nullptr;

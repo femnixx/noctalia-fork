@@ -42,11 +42,20 @@ private:
   void switchTab(std::size_t index);
   void buildTabBar();
   void rebuildTabContent(std::size_t index);
+  void buildHomeTab(Flex& container);
+  void buildMusicTab(Flex& container);
+  void buildClipboardTab(Flex& container);
+  void buildAlertsTab(Flex& container);
+  void buildShelfTab(Flex& container);
+  void buildNotesTab(Flex& container);
+  void buildControlsTab(Flex& container);
+  void buildBluetoothTab(Flex& container);
 
   ConfigService* m_config = nullptr;
   Flex* m_rootLayout = nullptr;
   Flex* m_tabBar = nullptr;
   Flex* m_contentArea = nullptr;
+  std::vector<Button*> m_tabButtons;
   std::vector<std::unique_ptr<Flex>> m_tabContents;
   std::size_t m_activeTab = 0;
 };
