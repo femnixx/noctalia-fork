@@ -6151,7 +6151,7 @@ void Bar::updateNotchContent(BarInstance& instance) {
                 }
               },
               26.0F, 13.0F);
-          primaryBtn->setPosition(rowX + 560.0F - 102.0F, slotY + 7.0F);
+          primaryBtn->setPosition(rowX + 560.0F - 102.0F, slotY + (rowH - 13.0F) * 0.5F);
           primaryBtn->layout(renderer);
           slot->addChild(std::move(primaryBtn));
           d.btDeviceSlotContents[i].push_back(static_cast<Node*>(slot->children().back().get()));
@@ -6163,7 +6163,7 @@ void Bar::updateNotchContent(BarInstance& instance) {
                   if (m_bluetooth != nullptr) m_bluetooth->forget(path);
                 },
                 26.0F, 13.0F);
-            forgetBtn->setPosition(rowX + 560.0F - 34.0F, slotY + 7.0F);
+            forgetBtn->setPosition(rowX + 560.0F - 34.0F, slotY + (rowH - 13.0F) * 0.5F);
             forgetBtn->layout(renderer);
             slot->addChild(std::move(forgetBtn));
             d.btDeviceSlotContents[i].push_back(static_cast<Node*>(slot->children().back().get()));
