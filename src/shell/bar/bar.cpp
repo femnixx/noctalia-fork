@@ -8915,6 +8915,7 @@ void Bar::buildNotchTabSound(BarInstance& instance) {
 void Bar::buildNotchTabBluetooth(BarInstance& instance) {
   auto& d = instance.notchDashboard;
   Node* t = d.tabs[9];
+  Renderer& renderer = instance.surface->renderTarget().renderer();
 
   // ===== Left Card — Connected Devices & Power Controls (x = 16, y = 6, w = 340, h = 192) =====
   auto leftCard = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x141416)},
@@ -8955,13 +8956,13 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
                                    })});
   t->addChild(std::move(toggleArea));
 
-  // Settings gear button (x = 312, y = 14, 26x26).
+  // Settings gear button (x = 312, y = 17, 26x26).
   {
     auto pill = makeHoverButton(instance, "settings", nullptr,
         []() { PanelManager::instance().togglePanel("control-center"); },
         26.0F, 13.0F);
     d.btSettingsBtn = pill.get();
-    d.btSettingsBtn->setPosition(312.0F, 14.0F);
+    d.btSettingsBtn->setPosition(312.0F, 17.0F);
     t->addChild(std::move(pill));
   }
 
@@ -8997,10 +8998,10 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
   searchPill->setPosition(460.0F, 12.0F);
   t->addChild(std::move(searchPill));
 
-  // Search magnifying-glass glyph (x = 470, y = 7).
+  // Search magnifying-glass glyph (x = 470, y = 19 inside pill at y=12).
   auto searchGlyph = ui::glyph({.glyph = "magnifying-glass", .glyphSize = 14.0F,
                                  .color = ColorSpec{.fixed = kNotchTextMuted}});
-  searchGlyph->setPosition(470.0F, 7.0F);
+  searchGlyph->setPosition(470.0F, 19.0F);
   t->addChild(std::move(searchGlyph));
 
   d.btSearchInput = static_cast<Input*>(t->addChild(ui::input({
@@ -9010,8 +9011,9 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
       .width = 192.0F, .height = 24.0F,
       .onChange = [this, &d](const std::string& value) { d.btSearchText = value; },
   })));
-  d.btSearchInput->setPosition(492.0F, 2.0F);
+  d.btSearchInput->setPosition(490.0F, 14.0F);
   d.btSearchInput->setValue(d.btSearchText);
+  d.btSearchInput->layout(renderer);
 
   // "Scanning..." status label (x = 702, y = 18).
   d.btScanningStatus = static_cast<Label*>(t->addChild(ui::label({.text = "",
@@ -9029,13 +9031,13 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
 
     auto scanGlyph = ui::glyph({.glyph = "refresh", .glyphSize = 14.0F,
                                  .color = ColorSpec{.fixed = kNotchText}});
-    scanGlyph->setPosition(876.0F, 7.0F);
+    scanGlyph->setPosition(876.0F, 19.0F);
     t->addChild(std::move(scanGlyph));
 
     auto scanLabel = static_cast<Label*>(t->addChild(ui::label({.text = "Scan",
                                                                    .fontSize = 13.0F,
                                                                    .color = ColorSpec{.fixed = kNotchText}})));
-    scanLabel->setPosition(896.0F, 7.0F);
+    scanLabel->setPosition(896.0F, 19.0F);
 
     auto scanArea = ui::inputArea({.x = 860.0F, .y = 12.0F, .width = 92.0F, .height = 28.0F,
                                    .onClick = notchVoidClick([this]() {
