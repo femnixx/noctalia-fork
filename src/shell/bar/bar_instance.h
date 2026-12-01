@@ -291,9 +291,12 @@ struct NotchDashboard {
 
   // Tab 9 — Bluetooth Devices (2-card layout: Connected left + Unified Devices right)
   Node* btConnectedCard = nullptr;     // Left card: power controls + connected device telemetry
-  Toggle* btPowerToggle = nullptr;     // Bluetooth powered toggle
+  Box* btPowerTrack = nullptr;         // Custom power toggle track box
+  Box* btPowerThumb = nullptr;         // Custom power toggle thumb box
   Flex* btSettingsBtn = nullptr;       // Settings gear button (left card header)
   Label* btScanningStatus = nullptr;   // "Scanning..." status indicator (right card header)
+  Input* btSearchInput = nullptr;      // Live search text input (right card header)
+  std::string btSearchText;            // Current search filter text
   Node* btConnectedViewport = nullptr; // Clipped viewport for connected device rows
   Node* btConnectedList = nullptr;     // Connected device rows container (inside viewport)
   std::vector<Node*> btConnectedRows;
@@ -302,7 +305,8 @@ struct NotchDashboard {
   Flex* btScanBtn = nullptr;           // Scan pill button (right card header)
   Node* btDevicesViewport = nullptr;   // Clipped viewport for unified device rows
   Node* btDevicesList = nullptr;       // Unified device rows container (inside viewport)
-  std::vector<Node*> btDevicesRows;
+  Box* btDeviceSlots[3] = {nullptr, nullptr, nullptr};  // 3 fixed row slots (y = 0, 46, 92)
+  std::vector<Node*> btDeviceSlotContents[3];           // Content nodes per slot (for cleanup)
   float btDevicesScrollY = 0.0F;       // Unified list scroll offset
 
   // Tab 10 — System Performance

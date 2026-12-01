@@ -5932,9 +5932,14 @@ void Bar::updateNotchContent(BarInstance& instance) {
     m_bluetooth->refresh();
     const auto& state = m_bluetooth->state();
 
-    // Left card: power toggle state.
-    if (d.btPowerToggle != nullptr) {
-      d.btPowerToggle->setChecked(state.powered);
+    // Left card: custom power toggle visual state.
+    if (d.btPowerTrack != nullptr && d.btPowerThumb != nullptr) {
+      const bool powered = state.powered;
+      d.btPowerTrack->setFill(ColorSpec{.fixed = powered ? rgbHex(0xFFFFFF) : rgbHex(0x222225)});
+      d.btPowerThumb->setFill(ColorSpec{.fixed = powered ? rgbHex(0x000000) : rgbHex(0x8E8E93)});
+      float thumbSize = 18.0F;
+      float thumbX = powered ? (262.0F + 40.0F - thumbSize - 2.0F) : (262.0F + 2.0F);
+      d.btPowerThumb->setPosition(thumbX, 15.0F);
     }
 
     // Right card: scanning status.
@@ -5942,32 +5947,38 @@ void Bar::updateNotchContent(BarInstance& instance) {
       d.btScanningStatus->setText(state.discovering ? "Scanning..." : "");
     }
 
-    // Collect connected devices (for left card) and unified paired+available devices (for right card).
-    std::vector<const BluetoothDeviceInfo*> connected;
-    std::vector<const BluetoothDeviceInfo*> unified;
+    // Collect all devices (paired + unpaired + connected), using address as fallback for unnamed.
+    std::vector<const BluetoothDeviceInfo*> allDevs;
     for (const auto& dev : m_bluetooth->devices()) {
-      if (dev.connected) {
-        connected.push_back(&dev);
-      } else if (dev.paired || !dev.connected) {
-        unified.push_back(&dev);
-      }
+      allDevs.push_back(&dev);
     }
     auto cmp = [](const BluetoothDeviceInfo* a, const BluetoothDeviceInfo* b) {
       return (a->alias.empty() ? a->address : a->alias)
              < (b->alias.empty() ? b->address : b->alias);
     };
-    std::ranges::sort(connected, cmp);
-    // Unified list: paired first, then available.
-    std::vector<const BluetoothDeviceInfo*> paired, available;
-    for (auto* dev : unified) {
-      if (dev->paired) paired.push_back(dev);
-      else available.push_back(dev);
+    std::ranges::sort(allDevs, cmp);
+
+    // Apply live search filter (by name or MAC address).
+    std::vector<const BluetoothDeviceInfo*> filtered;
+    for (auto* dev : allDevs) {
+      const std::string name = dev->alias.empty() ? dev->address : dev->alias;
+      if (d.btSearchText.empty() ||
+          name.find(d.btSearchText) != std::string::npos ||
+          dev->address.find(d.btSearchText) != std::string::npos) {
+        filtered.push_back(dev);
+      }
     }
-    std::ranges::sort(paired, cmp);
-    std::ranges::sort(available, cmp);
-    unified.clear();
-    unified.insert(unified.end(), paired.begin(), paired.end());
-    unified.insert(unified.end(), available.begin(), available.end());
+
+    // Split into connected (left card) and unified paired+available (right card).
+    std::vector<const BluetoothDeviceInfo*> connected;
+    std::vector<const BluetoothDeviceInfo*> unified;
+    for (auto* dev : filtered) {
+      if (dev->connected) {
+        connected.push_back(dev);
+      } else {
+        unified.push_back(dev);
+      }
+    }
 
     // ---- Left Card: Connected Device Telemetry Rows ----
     if (d.btConnectedList != nullptr) {
@@ -6061,45 +6072,47 @@ void Bar::updateNotchContent(BarInstance& instance) {
       }
     }
 
-    // ---- Right Card: Unified Device List ----
+    // ---- Right Card: Unified Device List (3 fixed slots with smooth scroll) ----
     if (d.btDevicesList != nullptr) {
-      for (auto* row : d.btDevicesRows) {
-        d.btDevicesList->removeChild(row);
-      }
-      d.btDevicesRows.clear();
+      const float rowStride = 46.0F;
+      const float viewportH = 140.0F;
+      const float maxScrollY = std::max(0.0f,
+          static_cast<float>(filtered.size()) * rowStride - viewportH);
+      // Clamp scroll offset.
+      if (d.btDevicesScrollY < 0.0F) d.btDevicesScrollY = 0.0F;
+      if (d.btDevicesScrollY > maxScrollY) d.btDevicesScrollY = maxScrollY;
 
-      if (unified.empty()) {
-        auto empty = static_cast<Label*>(d.btDevicesList->addChild(ui::label({
-            .text = "No devices — click Scan",
-            .fontSize = 12.0F,
-            .color = ColorSpec{.fixed = kNotchTextMuted}})));
-        empty->setPosition(12.0F, -d.btDevicesScrollY + 50.0F);
-      } else {
-        const float rowW = 576.0F;
-        const float rowH = 40.0F;
-        const float rowGap = 6.0F;
-        const float rowX = 12.0F;
-        float rowY = -d.btDevicesScrollY;
-        for (auto* dev : unified) {
-          if (rowY > 140.0F && rowY < -rowH) {
-            rowY += rowH + rowGap;
-            continue;
-          }
-          auto row = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x1A1A1D)},
-                              .border = ColorSpec{.fixed = rgbHex(0x2B2B2F)}, .borderWidth = 1.0F,
-                              .radius = 10.0F, .width = rowW, .height = rowH});
-          row->setPosition(rowX, rowY);
-          auto* rowPtr = static_cast<Box*>(d.btDevicesList->addChild(std::move(row)));
-          d.btDevicesRows.push_back(rowPtr);
+      int scrollStartRow = static_cast<int>(d.btDevicesScrollY / rowStride);
+      float subPixelOffset = d.btDevicesScrollY - static_cast<float>(scrollStartRow) * rowStride;
 
-          // Left Device-Type Glyph (x = 12, y = 12, 16px).
+      for (int i = 0; i < 3; ++i) {
+        // Clear previous slot content.
+        for (auto* child : d.btDeviceSlotContents[i]) {
+          d.btDeviceSlots[i]->removeChild(child);
+        }
+        d.btDeviceSlotContents[i].clear();
+
+        int deviceIndex = scrollStartRow + i;
+        auto* slot = d.btDeviceSlots[i];
+        if (deviceIndex < static_cast<int>(unified.size())) {
+          auto* dev = unified[static_cast<size_t>(deviceIndex)];
+
+          slot->setPosition(12.0F, static_cast<float>(i) * rowStride - subPixelOffset);
+          slot->setVisible(true);
+
+          const float rowX = 12.0F;
+          const float slotY = static_cast<float>(i) * rowStride - subPixelOffset;
+          const float rowH = 40.0F;
+
+          // Device-type glyph (x = 24 within slot, centered vertically).
           auto icon = ui::glyph({.glyph = btDeviceGlyph(dev->kind),
                                   .glyphSize = 16.0F,
                                   .color = ColorSpec{.fixed = dev->paired ? kNotchText : kNotchTextMuted}});
-          icon->setPosition(rowX + 12.0F, rowY + (rowH - 16.0F) * 0.5F);
-          rowPtr->addChild(std::move(icon));
+          icon->setPosition(rowX + 12.0F, slotY + (rowH - 16.0F) * 0.5F);
+          slot->addChild(std::move(icon));
+          d.btDeviceSlotContents[i].push_back(static_cast<Node*>(slot->children().back().get()));
 
-          // Name & MAC/Status (x = 38).
+          // Name & MAC/Status (x = 38 within slot).
           std::string tag = dev->paired ? "Paired" : "Available";
           std::string statusText = tag + " · " + dev->address;
           auto nameLbl = ui::label({.text = dev->alias.empty() ? dev->address : dev->alias,
@@ -6107,15 +6120,17 @@ void Bar::updateNotchContent(BarInstance& instance) {
                                      .color = ColorSpec{.fixed = kNotchText},
                                      .maxWidth = 360.0F, .maxLines = 1,
                                      .ellipsize = TextEllipsize::End});
-          nameLbl->setPosition(rowX + 38.0F, rowY + 6.0F);
-          rowPtr->addChild(std::move(nameLbl));
+          nameLbl->setPosition(rowX + 38.0F, slotY + 6.0F);
+          slot->addChild(std::move(nameLbl));
+          d.btDeviceSlotContents[i].push_back(static_cast<Node*>(slot->children().back().get()));
           auto statusLbl = ui::label({.text = statusText,
                                        .fontSize = 11.0F,
                                        .color = ColorSpec{.fixed = kNotchTextMuted}});
-          statusLbl->setPosition(rowX + 38.0F, rowY + 22.0F);
-          rowPtr->addChild(std::move(statusLbl));
+          statusLbl->setPosition(rowX + 38.0F, slotY + 22.0F);
+          slot->addChild(std::move(statusLbl));
+          d.btDeviceSlotContents[i].push_back(static_cast<Node*>(slot->children().back().get()));
 
-          // Right Action Buttons (y = 7).
+          // Right Action Buttons (y = 7 within slot).
           std::string primaryLabel = dev->paired ? "Connect" : "Pair";
           auto primaryGlyph = dev->paired ? "plug-connected" : "plus";
           auto primaryBtn = this->makeHoverButton(instance, primaryGlyph, nullptr,
@@ -6126,23 +6141,25 @@ void Bar::updateNotchContent(BarInstance& instance) {
                 }
               },
               26.0F, 13.0F);
-          primaryBtn->setPosition(rowX + rowW - 102.0F, rowY + 7.0F);
+          primaryBtn->setPosition(rowX + 576.0F - 102.0F, slotY + 7.0F);
           primaryBtn->layout(renderer);
-          rowPtr->addChild(std::move(primaryBtn));
+          slot->addChild(std::move(primaryBtn));
+          d.btDeviceSlotContents[i].push_back(static_cast<Node*>(slot->children().back().get()));
 
-          // Forget/Remove icon button (x = rowW - 34) for paired devices only.
+          // Forget/Remove icon button for paired devices only.
           if (dev->paired) {
             auto forgetBtn = this->makeHoverButton(instance, "trash", nullptr,
                 [this, path = dev->path]() {
                   if (m_bluetooth != nullptr) m_bluetooth->forget(path);
                 },
                 26.0F, 13.0F);
-            forgetBtn->setPosition(rowX + rowW - 34.0F, rowY + 7.0F);
+            forgetBtn->setPosition(rowX + 576.0F - 34.0F, slotY + 7.0F);
             forgetBtn->layout(renderer);
-            rowPtr->addChild(std::move(forgetBtn));
+            slot->addChild(std::move(forgetBtn));
+            d.btDeviceSlotContents[i].push_back(static_cast<Node*>(slot->children().back().get()));
           }
-
-          rowY += rowH + rowGap;
+        } else {
+          slot->setVisible(false);
         }
       }
     }
@@ -8896,31 +8913,45 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
   leftCard->setPosition(16.0F, 6.0F);
   d.btConnectedCard = static_cast<Box*>(t->addChild(std::move(leftCard)));
 
-  // Top Control Header (y = 14, h = 28).
+  // Top Control Header (midline y = 24).
+  // "Connected" title (x = 32, y = 17).
   auto connHeader = static_cast<Label*>(t->addChild(ui::label({.text = "Connected",
                                                                    .fontSize = 14.0F,
                                                                    .fontWeight = FontWeight::Bold,
                                                                    .color = ColorSpec{.fixed = kNotchText}})));
   connHeader->setPosition(32.0F, 17.0F);
 
-  // High-contrast Bluetooth Power Toggle Switch (x = 242, y = 14, w = 40, h = 22).
-  d.btPowerToggle = static_cast<Toggle*>(t->addChild(ui::toggle({
-      .checkedImmediate = m_bluetooth != nullptr && m_bluetooth->state().powered,
-      .enabled = m_bluetooth != nullptr,
-      .toggleSize = ToggleSize::Medium,
-      .onChange = [this](bool checked) {
-        if (m_bluetooth != nullptr) m_bluetooth->setPowered(checked);
-      },
-  })));
-  d.btPowerToggle->setPosition(242.0F, 14.0F);
+  // Custom high-contrast Power Toggle Switch (x = 262, y = 13, w = 40, h = 22, radius = 11).
+  bool btPowered = (m_bluetooth != nullptr && m_bluetooth->state().powered);
+  float tgX = 262.0F, tgY = 13.0F, tgW = 40.0F, tgH = 22.0F;
+  auto track = ui::box({.fill = ColorSpec{.fixed = btPowered ? rgbHex(0xFFFFFF) : rgbHex(0x222225)},
+                        .border = ColorSpec{.fixed = rgbHex(0x3A3A3F)}, .borderWidth = 1.0F,
+                        .radius = 11.0F, .width = tgW, .height = tgH});
+  track->setPosition(tgX, tgY);
+  d.btPowerTrack = static_cast<Box*>(t->addChild(std::move(track)));
 
-  // Settings icon button (x = 292, y = 12, 26x26).
+  float thumbSize = 18.0F;
+  float thumbX = btPowered ? (tgX + tgW - thumbSize - 2.0F) : (tgX + 2.0F);
+  float thumbY = tgY + 2.0F;
+  auto thumb = ui::box({.fill = ColorSpec{.fixed = btPowered ? rgbHex(0x000000) : rgbHex(0x8E8E93)},
+                        .radius = thumbSize * 0.5F, .width = thumbSize, .height = thumbSize});
+  thumb->setPosition(thumbX, thumbY);
+  d.btPowerThumb = static_cast<Box*>(t->addChild(std::move(thumb)));
+
+  auto toggleArea = ui::inputArea({.x = tgX, .y = tgY, .width = tgW, .height = tgH,
+                                   .onClick = notchVoidClick([this]() {
+                                     if (m_bluetooth != nullptr)
+                                       m_bluetooth->setPowered(!m_bluetooth->state().powered);
+                                   })});
+  t->addChild(std::move(toggleArea));
+
+  // Settings gear button (x = 312, y = 11, 26x26).
   {
     auto pill = makeHoverButton(instance, "settings", nullptr,
         []() { PanelManager::instance().togglePanel("control-center"); },
         26.0F, 13.0F);
     d.btSettingsBtn = pill.get();
-    d.btSettingsBtn->setPosition(292.0F, 12.0F);
+    d.btSettingsBtn->setPosition(312.0F, 11.0F);
     t->addChild(std::move(pill));
   }
 
@@ -8941,40 +8972,72 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
   rightCard->setPosition(368.0F, 6.0F);
   d.btDevicesCard = static_cast<Box*>(t->addChild(std::move(rightCard)));
 
-  // Header Row (y = 14, h = 28).
+  // Header Row (midline y = 26).
+  // "Devices" title (x = 384, y = 17).
   auto devHeader = static_cast<Label*>(t->addChild(ui::label({.text = "Devices",
-                                                                  .fontSize = 14.0F,
-                                                                  .fontWeight = FontWeight::Bold,
-                                                                  .color = ColorSpec{.fixed = kNotchText}})));
+                                                                   .fontSize = 14.0F,
+                                                                   .fontWeight = FontWeight::Bold,
+                                                                   .color = ColorSpec{.fixed = kNotchText}})));
   devHeader->setPosition(384.0F, 17.0F);
 
-  // Scanning status indicator (x = 436, y = 19).
+  // Live Search TextInput pill (x = 460, y = 12, w = 230, h = 28).
+  auto searchPill = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x1A1A1D)},
+                             .border = ColorSpec{.fixed = rgbHex(0x2B2B2F)}, .borderWidth = 1.0F,
+                             .radius = 8.0F, .width = 230.0F, .height = 28.0F});
+  searchPill->setPosition(460.0F, 12.0F);
+  t->addChild(std::move(searchPill));
+
+  // Search magnifying-glass glyph (x = 472, y = 14).
+  auto searchGlyph = ui::glyph({.glyph = "magnifying-glass", .glyphSize = 14.0F,
+                                 .color = ColorSpec{.fixed = kNotchTextMuted}});
+  searchGlyph->setPosition(472.0F, 14.0F);
+  t->addChild(std::move(searchGlyph));
+
+  d.btSearchInput = static_cast<Input*>(t->addChild(ui::input({
+      .placeholder = "Search devices...",
+      .fontSize = 12.0F,
+      .frameVisible = false,
+      .width = 192.0F, .height = 28.0F,
+      .onChange = [this, &d](const std::string& value) { d.btSearchText = value; },
+  })));
+  d.btSearchInput->setPosition(494.0F, 12.0F);
+  d.btSearchInput->setValue(d.btSearchText);
+
+  // "Scanning..." status label (x = 702, y = 18).
   d.btScanningStatus = static_cast<Label*>(t->addChild(ui::label({.text = "",
                                                                      .fontSize = 11.0F,
                                                                      .color = ColorSpec{.fixed = kNotchTextMuted}})));
-  d.btScanningStatus->setPosition(436.0F, 19.0F);
+  d.btScanningStatus->setPosition(702.0F, 18.0F);
 
-  // Right-aligned Scan pill button (x = 496, y = 12, w = 88, h = 28).
+  // Right-aligned Scan pill button (x = 860, y = 12, w = 92, h = 28).
   {
-    auto pill = makeHoverButton(instance, "refresh", nullptr,
-        [this]() {
-          if (m_bluetooth != nullptr) {
-            if (m_bluetooth->state().discovering) {
-              m_bluetooth->stopDiscovery();
-            } else {
-              m_bluetooth->startDiscovery();
-            }
-          }
-        },
-        26.0F, 13.0F);
-    d.btScanBtn = pill.get();
-    d.btScanBtn->setPosition(496.0F, 12.0F);
-    // Wrap in a wider pill-shaped button container.
+    auto pill = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x1C1C1F)},
+                         .border = ColorSpec{.fixed = rgbHex(0x2B2B2F)}, .borderWidth = 1.0F,
+                         .radius = 8.0F, .width = 92.0F, .height = 28.0F});
+    pill->setPosition(860.0F, 12.0F);
     t->addChild(std::move(pill));
+
+    auto scanGlyph = ui::glyph({.glyph = "refresh", .glyphSize = 13.0F,
+                                 .color = ColorSpec{.fixed = kNotchText}});
+    scanGlyph->setPosition(872.0F, 14.0F);
+    t->addChild(std::move(scanGlyph));
+
     auto scanLabel = static_cast<Label*>(t->addChild(ui::label({.text = "Scan",
                                                                    .fontSize = 13.0F,
                                                                    .color = ColorSpec{.fixed = kNotchText}})));
-    scanLabel->setPosition(528.0F, 18.0F);
+    scanLabel->setPosition(890.0F, 17.0F);
+
+    auto scanArea = ui::inputArea({.x = 860.0F, .y = 12.0F, .width = 92.0F, .height = 28.0F,
+                                   .onClick = notchVoidClick([this]() {
+                                     if (m_bluetooth != nullptr) {
+                                       if (m_bluetooth->state().discovering) {
+                                         m_bluetooth->stopDiscovery();
+                                       } else {
+                                         m_bluetooth->startDiscovery();
+                                       }
+                                     }
+                                   })});
+    t->addChild(std::move(scanArea));
   }
 
   // Unified vertically scrollable device list (y = 48..188).
@@ -8986,6 +9049,16 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
   d.btDevicesList = static_cast<Node*>(d.btDevicesViewport->addChild(ui::node({.x = 0.0F, .y = 0.0F,
                                                                                .width = 600.0F,
                                                                                .participatesInLayout = false})));
+
+  // 3 fixed row slots (y = 0, 46, 92 within list node).
+  for (int i = 0; i < 3; ++i) {
+    auto slot = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x1A1A1D)},
+                          .border = ColorSpec{.fixed = rgbHex(0x2B2B2F)}, .borderWidth = 1.0F,
+                          .radius = 10.0F, .width = 576.0F, .height = 40.0F});
+    slot->setPosition(12.0F, static_cast<float>(i) * 46.0F);
+    slot->setVisible(false);
+    d.btDeviceSlots[i] = static_cast<Box*>(d.btDevicesList->addChild(std::move(slot)));
+  }
 }
 // ===========================================================================
 // Tab 10 — System Performance
@@ -9669,10 +9742,11 @@ bool Bar::handleNotchPointerEvent(BarInstance& instance, const PointerEvent& eve
         sy >= kNotchContentY + 6.0F && sy <= kNotchContentY + 198.0F &&
         sx >= kNotchContentX + 368.0F && sx <= kNotchContentX + 968.0F) {
       auto& d = instance.notchDashboard;
-      const float rowStride = 46.0F; // rowH(40) + rowGap(6)
+      const float rowStride = 46.0F;
       const float viewportH = 140.0F;
+      const int devCount = static_cast<int>(m_bluetooth->devices().size());
       const float maxScrollY = std::max(0.0f,
-          static_cast<float>(d.btDevicesRows.size()) * rowStride - viewportH);
+          static_cast<float>(devCount) * rowStride - viewportH);
       if (event.axisValue > 0.0 && d.btDevicesScrollY > 0.0F) {
         d.btDevicesScrollY = std::max(0.0F, d.btDevicesScrollY - rowStride * 0.5F);
       } else if (event.axisValue < 0.0 && d.btDevicesScrollY < maxScrollY) {
