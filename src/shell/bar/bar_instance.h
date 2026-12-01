@@ -289,22 +289,21 @@ struct NotchDashboard {
   float soundAppsScrollY = 0.0F;          // persistent smooth scroll offset for app list
   Label* soundEmptyLabel = nullptr;       // "No active audio applications" label
 
-  // Tab 9 — Bluetooth Devices (3-card layout)
-  Node* btControlsCard = nullptr;   // Card 1: controls (powered, discoverable, scan, settings)
-  Toggle* btPowerToggle = nullptr;  // Bluetooth powered toggle
-  Toggle* btDiscToggle = nullptr;   // Discoverable toggle
-  Flex* btScanBtn = nullptr;        // Scan pill button
-  Flex* btSettingsBtn = nullptr;    // Settings gear button
-  Node* btPairedCard = nullptr;     // Card 2: paired devices list (scrollable)
-  Node* btPairedViewport = nullptr; // Clipped viewport for paired device rows
-  Node* btPairedList = nullptr;     // Paired device rows container (inside viewport)
-  std::vector<Node*> btPairedRows;
-  float btPairedScrollY = 0.0F;     // Paired list scroll offset
-  Node* btAvailableCard = nullptr;  // Card 3: available/unpaired devices list (scrollable)
-  Node* btAvailableViewport = nullptr; // Clipped viewport for available device rows
-  Node* btAvailableList = nullptr;  // Available device rows container (inside viewport)
-  std::vector<Node*> btAvailableRows;
-  float btAvailableScrollY = 0.0F;  // Available list scroll offset
+  // Tab 9 — Bluetooth Devices (2-card layout: Connected left + Unified Devices right)
+  Node* btConnectedCard = nullptr;     // Left card: power controls + connected device telemetry
+  Toggle* btPowerToggle = nullptr;     // Bluetooth powered toggle
+  Flex* btSettingsBtn = nullptr;       // Settings gear button (left card header)
+  Label* btScanningStatus = nullptr;   // "Scanning..." status indicator (right card header)
+  Node* btConnectedViewport = nullptr; // Clipped viewport for connected device rows
+  Node* btConnectedList = nullptr;     // Connected device rows container (inside viewport)
+  std::vector<Node*> btConnectedRows;
+  float btConnectedScrollY = 0.0F;     // Connected list scroll offset
+  Node* btDevicesCard = nullptr;       // Right card: unified paired+available device list
+  Flex* btScanBtn = nullptr;           // Scan pill button (right card header)
+  Node* btDevicesViewport = nullptr;   // Clipped viewport for unified device rows
+  Node* btDevicesList = nullptr;       // Unified device rows container (inside viewport)
+  std::vector<Node*> btDevicesRows;
+  float btDevicesScrollY = 0.0F;       // Unified list scroll offset
 
   // Tab 10 — System Performance
   Label* sysCpuPct = nullptr;
