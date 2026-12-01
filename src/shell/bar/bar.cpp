@@ -9068,14 +9068,17 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
     scanLabel->setPosition(896.0F, 18.0F);
 
     auto scanArea = ui::inputArea({.x = 860.0F, .y = 12.0F, .width = 92.0F, .height = 28.0F,
-                                   .onClick = notchVoidClick([this]() {
-                                     if (m_bluetooth != nullptr) {
-                                       if (!m_bluetooth->state().powered) {
-                                         m_bluetooth->setPowered(true);
-                                       }
-                                       m_bluetooth->startDiscovery();
-                                     }
-                                   })});
+                                    .onClick = notchVoidClick([this]() {
+                                      if (m_bluetooth != nullptr) {
+                                        kLog.info("bluetooth scan triggered");
+                                        if (!m_bluetooth->state().powered) {
+                                          kLog.info("bluetooth powering on before scan");
+                                          m_bluetooth->setPowered(true);
+                                          return;
+                                        }
+                                        m_bluetooth->startDiscovery();
+                                      }
+                                    })});
     d.btScanArea = static_cast<InputArea*>(scanArea.get());
     t->addChild(std::move(scanArea));
   }
