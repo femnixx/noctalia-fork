@@ -6095,14 +6095,14 @@ void Bar::updateNotchContent(BarInstance& instance) {
         if (i < visibleCount) {
           auto* dev = unified[static_cast<size_t>(i)];
 
-          slot->setPosition(12.0F, static_cast<float>(i) * rowStride - subPixelOffset);
+          slot->setPosition(20.0F, static_cast<float>(i) * rowStride - subPixelOffset);
           slot->setVisible(true);
 
-          const float rowX = 12.0F;
+          const float rowX = 20.0F;
           const float slotY = static_cast<float>(i) * rowStride - subPixelOffset;
           const float rowH = 40.0F;
 
-          // Device-type glyph (x = 24 within slot, centered vertically).
+          // Device-type glyph (x = 32 within slot, centered vertically).
           const char* devGlyph = btDeviceGlyph(dev->kind);
           // Override with headphones glyph for audio headset devices.
           std::string devNameLower = dev->alias.empty() ? dev->address : dev->alias;
@@ -6122,21 +6122,21 @@ void Bar::updateNotchContent(BarInstance& instance) {
           slot->addChild(std::move(icon));
           d.btDeviceSlotContents[i].push_back(static_cast<Node*>(slot->children().back().get()));
 
-          // Name & MAC/Status (x = 38 within slot).
+          // Name & MAC/Status (x = 46 within slot).
           std::string tag = dev->paired ? "Paired" : "Available";
           std::string statusText = tag + " · " + dev->address;
           auto nameLbl = ui::label({.text = dev->alias.empty() ? dev->address : dev->alias,
                                      .fontSize = 13.0F, .fontWeight = FontWeight::Bold,
                                      .color = ColorSpec{.fixed = kNotchText},
-                                     .maxWidth = 360.0F, .maxLines = 1,
+                                     .maxWidth = 344.0F, .maxLines = 1,
                                      .ellipsize = TextEllipsize::End});
-          nameLbl->setPosition(rowX + 38.0F, slotY + 6.0F);
+          nameLbl->setPosition(rowX + 26.0F, slotY + 6.0F);
           slot->addChild(std::move(nameLbl));
           d.btDeviceSlotContents[i].push_back(static_cast<Node*>(slot->children().back().get()));
           auto statusLbl = ui::label({.text = statusText,
                                        .fontSize = 11.0F,
                                        .color = ColorSpec{.fixed = kNotchTextMuted}});
-          statusLbl->setPosition(rowX + 38.0F, slotY + 22.0F);
+          statusLbl->setPosition(rowX + 26.0F, slotY + 22.0F);
           slot->addChild(std::move(statusLbl));
           d.btDeviceSlotContents[i].push_back(static_cast<Node*>(slot->children().back().get()));
 
@@ -6151,7 +6151,7 @@ void Bar::updateNotchContent(BarInstance& instance) {
                 }
               },
               26.0F, 13.0F);
-          primaryBtn->setPosition(rowX + 576.0F - 102.0F, slotY + 7.0F);
+          primaryBtn->setPosition(rowX + 560.0F - 102.0F, slotY + 7.0F);
           primaryBtn->layout(renderer);
           slot->addChild(std::move(primaryBtn));
           d.btDeviceSlotContents[i].push_back(static_cast<Node*>(slot->children().back().get()));
@@ -6163,7 +6163,7 @@ void Bar::updateNotchContent(BarInstance& instance) {
                   if (m_bluetooth != nullptr) m_bluetooth->forget(path);
                 },
                 26.0F, 13.0F);
-            forgetBtn->setPosition(rowX + 576.0F - 34.0F, slotY + 7.0F);
+            forgetBtn->setPosition(rowX + 560.0F - 34.0F, slotY + 7.0F);
             forgetBtn->layout(renderer);
             slot->addChild(std::move(forgetBtn));
             d.btDeviceSlotContents[i].push_back(static_cast<Node*>(slot->children().back().get()));
@@ -9059,6 +9059,17 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
   d.btDevicesList = static_cast<Node*>(d.btDevicesViewport->addChild(ui::node({.x = 0.0F, .y = 0.0F,
                                                                                .width = 600.0F,
                                                                                .participatesInLayout = false})));
+  d.btDevicesList->setClipChildren(true);
+
+  // 3 fixed row slots (y = 0, 46, 92 within list node).
+  for (int i = 0; i < 3; ++i) {
+    auto slot = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x1A1A1D)},
+                          .border = ColorSpec{.fixed = rgbHex(0x2B2B2F)}, .borderWidth = 1.0F,
+                          .radius = 10.0F, .width = 560.0F, .height = 40.0F});
+    slot->setPosition(20.0F, static_cast<float>(i) * 46.0F);
+    slot->setVisible(false);
+    d.btDeviceSlots[i] = static_cast<Box*>(d.btDevicesList->addChild(std::move(slot)));
+  }
 
   // 3 fixed row slots (y = 0, 46, 92 within list node).
   for (int i = 0; i < 3; ++i) {
