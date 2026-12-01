@@ -9008,10 +9008,10 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
       .placeholder = "Search devices...",
       .fontSize = 12.0F,
       .frameVisible = false,
-      .width = 192.0F, .height = 24.0F,
+      .width = 192.0F, .height = 28.0F,
       .onChange = [this, &d](const std::string& value) { d.btSearchText = value; },
   })));
-  d.btSearchInput->setPosition(490.0F, 14.0F);
+  d.btSearchInput->setPosition(490.0F, 12.0F);
   d.btSearchInput->setValue(d.btSearchText);
   d.btSearchInput->layout(renderer);
 
@@ -9037,7 +9037,7 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
     auto scanLabel = static_cast<Label*>(t->addChild(ui::label({.text = "Scan",
                                                                    .fontSize = 13.0F,
                                                                    .color = ColorSpec{.fixed = kNotchText}})));
-    scanLabel->setPosition(896.0F, 19.0F);
+    scanLabel->setPosition(896.0F, 18.0F);
 
     auto scanArea = ui::inputArea({.x = 860.0F, .y = 12.0F, .width = 92.0F, .height = 28.0F,
                                    .onClick = notchVoidClick([this]() {
