@@ -29,6 +29,7 @@ class Label;
 class Button;
 class Slider;
 class ProgressBar;
+class Toggle;
 class ScrollView;
 class Input;
 class ScrollViewState;
@@ -288,14 +289,22 @@ struct NotchDashboard {
   float soundAppsScrollY = 0.0F;          // persistent smooth scroll offset for app list
   Label* soundEmptyLabel = nullptr;       // "No active audio applications" label
 
-  // Tab 9 — Bluetooth Devices
-  Glyph* btPowerGlyph = nullptr;
-  Flex* btPowerPill = nullptr;
-  Label* btPowerLabel = nullptr;
-  Flex* btScanBtn = nullptr;
-  Flex* btSettingsBtn = nullptr;
-  Node* btDeviceList = nullptr;
-  std::vector<Node*> btDeviceRows;
+  // Tab 9 — Bluetooth Devices (3-card layout)
+  Node* btControlsCard = nullptr;   // Card 1: controls (powered, discoverable, scan, settings)
+  Toggle* btPowerToggle = nullptr;  // Bluetooth powered toggle
+  Toggle* btDiscToggle = nullptr;   // Discoverable toggle
+  Flex* btScanBtn = nullptr;        // Scan pill button
+  Flex* btSettingsBtn = nullptr;    // Settings gear button
+  Node* btPairedCard = nullptr;     // Card 2: paired devices list (scrollable)
+  Node* btPairedViewport = nullptr; // Clipped viewport for paired device rows
+  Node* btPairedList = nullptr;     // Paired device rows container (inside viewport)
+  std::vector<Node*> btPairedRows;
+  float btPairedScrollY = 0.0F;     // Paired list scroll offset
+  Node* btAvailableCard = nullptr;  // Card 3: available/unpaired devices list (scrollable)
+  Node* btAvailableViewport = nullptr; // Clipped viewport for available device rows
+  Node* btAvailableList = nullptr;  // Available device rows container (inside viewport)
+  std::vector<Node*> btAvailableRows;
+  float btAvailableScrollY = 0.0F;  // Available list scroll offset
 
   // Tab 10 — System Performance
   Label* sysCpuPct = nullptr;
