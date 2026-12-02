@@ -5620,15 +5620,12 @@ void Bar::updateNotchContent(BarInstance& instance) {
 
       const float rowH = 22.0F;
       const float rowGap = 4.0F;
-      float rowY = 0.0F;
+      d.calReminderList->content()->setGap(rowGap);
       for (std::size_t i = 0; i < reminders.size(); ++i) {
         auto row = ui::row({.align = FlexAlign::Center, .justify = FlexJustify::SpaceBetween,
                             .paddingH = 12.0F, .fill = ColorSpec{.fixed = kNotchCard},
                             .radius = 6.0F, .border = ColorSpec{.fixed = kNotchHairline},
                             .borderWidth = 1.0F, .width = 568.0F, .height = rowH});
-        row->setParticipatesInLayout(false);
-        row->setPosition(0.0F, rowY);
-        rowY += rowH + rowGap;
         auto* rowPtr = static_cast<Flex*>(d.calReminderList->content()->addChild(std::move(row)));
         d.calReminderRows.push_back(rowPtr);
 
@@ -5727,8 +5724,6 @@ void Bar::updateNotchContent(BarInstance& instance) {
         rowPtr->addChild(std::move(trashBtn));
       }
       d.calReminderList->layout(instance.surface->renderTarget().renderer());
-      // Set content extent so ScrollView can scroll through all rows.
-      d.calReminderList->content()->setSize(568.0F, rowY);
     }
   }
 
@@ -8695,9 +8690,10 @@ void Bar::rebuildNotchTabCalendarDayGrid(BarInstance& instance) {
     d.calDayCells.push_back(t->addChild(std::move(dayNum)));
 
     auto area = ui::inputArea({.x = x, .y = y, .width = cellW, .height = cellH,
-                               .onClick = [this, &d, day](const InputArea::PointerData&) {
+                               .onClick = [this, &d, day, &instance](const InputArea::PointerData&) {
                                  d.calSelectedDay = day;
                                  d.calRemindersSnapshotHash = "0";
+                                 rebuildNotchTabCalendarDayGrid(instance);
                                }});
     d.calDayCells.push_back(t->addChild(std::move(area)));
   }
