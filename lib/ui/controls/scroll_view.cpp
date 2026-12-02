@@ -537,7 +537,7 @@ void ScrollView::doLayout(Renderer& renderer) {
       );
     }
 
-    if (m_horizontalWidth > 0.0F) {
+    if (m_horizontalWidth > 0.0F || (m_reserveScrollbarGutter && !m_scrollbarShown)) {
       m_viewportArea->setPosition(clipInset + (Style::rtl() ? gutter : 0.0F), clipInset);
       m_viewportArea->setFrameSize(std::max(0.0F, clipW - gutter), clipH);
     }

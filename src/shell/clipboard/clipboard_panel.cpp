@@ -404,8 +404,13 @@ namespace {
           })
       );
 
-      // In compact notch mode, add inline copy / pin / trash buttons at the
+      // Text click area: toggles expanded/collapsed preview.
+      m_textArea = static_cast<InputArea*>(m_row->addChild(ui::inputArea({
+          .participatesInLayout = false,
+          .onClick = [this](const InputArea::PointerData&) { setExpanded(!m_expanded); },
+      })));
       // right of every row, plus a photo badge overlay on image thumbnails.
+      // In compact notch mode, add inline copy / pin / trash buttons at the
       if (m_notchCompactMode) {
         m_photoBadge = static_cast<Glyph*>(m_lead->addChild(
             ui::glyph({
@@ -436,6 +441,16 @@ namespace {
     void setOnPin(std::function<void()> cb) { onPin = std::move(cb); }
     void setOnTrash(std::function<void()> cb) { onTrash = std::move(cb); }
 
+    void setExpanded(bool expanded) {
+      if (m_expanded == expanded) return;
+      m_expanded = expanded;
+      if (m_title != nullptr) {
+        m_title->setMaxLines(expanded ? 0 : 1);
+      }
+    }
+
+    bool isExpanded() const noexcept { return m_expanded; }
+
     void bind(
         Renderer& renderer, const ClipboardEntry& entry, std::size_t historyIndex, float width, float height,
         bool selected, bool hovered, std::string imageSource
@@ -459,6 +474,9 @@ namespace {
 
       const std::string rawTitle = entryTitle(entry);
       m_title->setText(m_isImage ? rawTitle : collapseWhitespace(rawTitle));
+      // Reset to collapsed state on rebind.
+      m_expanded = false;
+      m_title->setMaxLines(1);
       m_meta->setText(formatTimeAgo(entry.capturedAt) + "  •  " + formatBytes(entry.byteSize));
 
       if (m_glyph != nullptr) {
@@ -703,10 +721,12 @@ namespace {
     bool m_hovered = false;
     bool m_isImage = false;
     bool m_pinned = false;
+    bool m_expanded = false;
     std::string m_imageSource;
     std::function<void()> onCopy;
     std::function<void()> onPin;
     std::function<void()> onTrash;
+    InputArea* m_textArea = nullptr;
   };
 
 } // namespace

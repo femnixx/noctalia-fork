@@ -61,6 +61,7 @@
 #include <atomic>
 #include <array>
 #include <cerrno>
+#include <iomanip>
 #include <numeric>
 #include <cmath>
 #include <chrono>
@@ -70,6 +71,7 @@
 #include <linux/input-event-codes.h>
 #include <optional>
 #include <ranges>
+#include <string_view>
 #include <fcntl.h>
 #include <poll.h>
 #include <thread>
@@ -133,6 +135,234 @@ namespace {
   constexpr float kNotchContentH = 204.0F;
   constexpr std::size_t kNotchNavTabCount = 6; // top-row nav tabs (Home..Notes)
   constexpr std::size_t kNotchTabCount = 13;   // total tab containers (0..12)
+
+  // ---------------------------------------------------------------------------
+  // Calendar reminder JSON helpers (bar-owned calendar_reminders.json).
+  // Storage: {"YYYY-MM-DD": [{"text": "...", "created_at": "ISO8601Z"}, ...]}
+  // Legacy plain-string entries ("reminder") are still readable and migrated on write.
+  // ---------------------------------------------------------------------------
+
+  struct CalReminder {
+    std::string text;
+    std::string createdAt; // ISO 8601 UTC, empty for legacy entries
+  };
+
+  std::string escapeJson(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 2);
+    for (char c : s) {
+      switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+          if (static_cast<unsigned char>(c) < 0x20) {
+            out += std::format("\\u{:04x}", static_cast<unsigned int>(c));
+          } else {
+            out += c;
+          }
+          break;
+      }
+    }
+    return out;
+  }
+
+  std::string unescapeJson(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size(); ++i) {
+      char c = s[i];
+      if (c == '\\' && i + 1 < s.size()) {
+        char n = s[++i];
+        switch (n) {
+          case '"': out += '"'; break;
+          case '\\': out += '\\'; break;
+          case '/': out += '/'; break;
+          case 'b': out += '\b'; break;
+          case 'f': out += '\f'; break;
+          case 'n': out += '\n'; break;
+          case 'r': out += '\r'; break;
+          case 't': out += '\t'; break;
+          case 'u':
+            if (i + 6 <= s.size()) {
+              unsigned int cp = 0;
+              std::from_chars(s.data() + i + 1, s.data() + i + 5, cp, 16);
+              i += 4;
+              out += static_cast<char>(cp);
+            }
+            break;
+          default: out += n; break;
+        }
+      } else {
+        out += c;
+      }
+    }
+    return out;
+  }
+
+  // Extract a JSON string literal starting at `pos` (points at opening quote).
+  // Returns unescaped content and advances pos just past the closing quote.
+  std::optional<std::string> extractJsonString(const std::string& s, std::size_t& pos) {
+    if (pos >= s.size() || s[pos] != '"') return std::nullopt;
+    ++pos;
+    std::size_t start = pos;
+    while (pos < s.size()) {
+      char c = s[pos];
+      if (c == '\\') { pos += 2; continue; }
+      if (c == '"') {
+        std::string raw{s.substr(start, pos - start)};
+        ++pos;
+        return unescapeJson(raw);
+      }
+      ++pos;
+    }
+    return std::nullopt;
+  }
+
+  // Split top-level JSON array items (content between [ and ]) on commas at depth 0.
+  std::vector<std::string_view> splitJsonItems(std::string_view items) {
+    std::vector<std::string_view> out;
+    std::size_t start = 0;
+    int depth = 0;
+    bool inStr = false;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      char c = items[i];
+      if (inStr) {
+        if (c == '\\') { ++i; continue; }
+        if (c == '"') inStr = false;
+      } else {
+        if (c == '"') { inStr = true; }
+        else if (c == '{' || c == '[') { ++depth; }
+        else if (c == '}' || c == ']') { if (depth > 0) --depth; }
+        else if (c == ',' && depth == 0) {
+          out.emplace_back(items.substr(start, i - start));
+          start = i + 1;
+        }
+      }
+    }
+    out.emplace_back(items.substr(start));
+    return out;
+  }
+
+  static std::string_view trimSv(std::string_view sv) {
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+    return sv;
+  }
+
+  CalReminder parseCalReminderItem(std::string_view item) {
+    CalReminder r;
+    item = trimSv(item);
+    if (item.empty()) return r;
+    if (item.front() == '"') {
+      // Legacy plain-string entry.
+      std::string str{item};
+      std::size_t pos = 0;
+      if (auto extracted = extractJsonString(str, pos)) r.text = *extracted;
+      return r;
+    }
+    if (item.front() == '{') {
+      std::string obj{item};
+      // "text"
+      std::size_t tk = obj.find("\"text\"");
+      if (tk != std::string::npos) {
+        std::size_t colon = obj.find(':', tk);
+        std::size_t q1 = obj.find('"', colon + 1);
+        if (q1 != std::string::npos) {
+          std::size_t pos = q1;
+          if (auto extracted = extractJsonString(obj, pos)) r.text = *extracted;
+        }
+      }
+      // "created_at"
+      std::size_t ck = obj.find("\"created_at\"");
+      if (ck != std::string::npos) {
+        std::size_t colon = obj.find(':', ck);
+        std::size_t q1 = obj.find('"', colon + 1);
+        if (q1 != std::string::npos) {
+          std::size_t pos = q1;
+          if (auto extracted = extractJsonString(obj, pos)) r.createdAt = *extracted;
+        }
+      }
+    }
+    return r;
+  }
+
+  std::vector<CalReminder> parseCalRemindersForDate(const std::string& content, const std::string& key) {
+    std::vector<CalReminder> out;
+    std::string keyPattern = "\"" + key + "\"";
+    std::size_t pos = content.find(keyPattern);
+    if (pos == std::string::npos) return out;
+    std::size_t bracket = content.find('[', pos);
+    std::size_t endBracket = content.find(']', bracket);
+    if (bracket == std::string::npos || endBracket == std::string::npos || endBracket < bracket) return out;
+    std::string itemsContent = content.substr(bracket + 1, endBracket - bracket - 1);
+    for (std::string_view item : splitJsonItems(itemsContent)) {
+      CalReminder r = parseCalReminderItem(item);
+      if (!r.text.empty()) out.push_back(std::move(r));
+    }
+    return out;
+  }
+
+  std::map<std::string, std::vector<CalReminder>> parseAllCalReminders(const std::string& content) {
+    std::map<std::string, std::vector<CalReminder>> out;
+    std::size_t pos = 0;
+    while ((pos = content.find('"', pos)) != std::string::npos) {
+      std::size_t kend = content.find('"', pos + 1);
+      if (kend == std::string::npos) break;
+      std::string candidate = content.substr(pos + 1, kend - pos - 1);
+      std::size_t after = content.find(':', kend + 1);
+      if (after != std::string::npos && content.find('[', after) != std::string::npos &&
+          candidate.size() == 10 && candidate[4] == '-' && candidate[7] == '-') {
+        auto items = parseCalRemindersForDate(content, candidate);
+        if (!items.empty()) out.emplace(candidate, std::move(items));
+      }
+      pos = kend + 1;
+    }
+    return out;
+  }
+
+  std::string serializeCalReminders(const std::map<std::string, std::vector<CalReminder>>& all) {
+    std::string out = "{\n";
+    std::size_t entryIdx = 0;
+    for (const auto& [dateKey, items] : all) {
+      out += std::format("  \"{}\": [", escapeJson(dateKey));
+      for (std::size_t i = 0; i < items.size(); ++i) {
+        out += std::format("{{\"text\": \"{}\", \"created_at\": \"{}\"}}", escapeJson(items[i].text),
+                           escapeJson(items[i].createdAt));
+        if (i + 1 < items.size()) out += ", ";
+      }
+      out += "]";
+      if (entryIdx + 1 < all.size()) out += ",";
+      out += "\n";
+      ++entryIdx;
+    }
+    out += "}\n";
+    return out;
+  }
+
+  std::string currentUtcIso8601() {
+    auto now = std::chrono::system_clock::now();
+    std::time_t nowTime = std::chrono::system_clock::to_time_t(now);
+    std::tm tm = *std::gmtime(&nowTime);
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm);
+    return buf;
+  }
+
+  std::string formatCalReminderTimestamp(const std::string& createdAt) {
+    if (createdAt.empty()) return {};
+    std::tm tm = {};
+    std::istringstream iss(createdAt);
+    iss >> std::get_time(&tm, "%Y-%m-%dT%H:%M:%SZ");
+    if (iss.fail()) return {};
+    char buf[64];
+    std::strftime(buf, sizeof(buf), "%b %d, %Y %H:%M", &tm);
+    return buf;
+  }
 
   std::string activeWorkspaceId(const std::vector<Workspace>& workspaces) {
     for (const auto& workspace : workspaces) {
@@ -4204,11 +4434,27 @@ public:
         .participatesInLayout = false,
         .onClick = [this](const InputArea::PointerData&) { if (onToggle) onToggle(); },
     })));
+
+    // Text click area: toggles expanded/collapsed preview.
+    m_textArea = static_cast<InputArea*>(addChild(ui::inputArea({
+        .participatesInLayout = false,
+        .onClick = [this](const InputArea::PointerData&) { setExpanded(!m_expanded); },
+    })));
   }
 
   void setOnCopy(std::function<void()> cb) { onCopy = std::move(cb); }
   void setOnTrash(std::function<void()> cb) { onTrash = std::move(cb); }
   void setOnToggle(std::function<void()> cb) { onToggle = std::move(cb); }
+
+    void setExpanded(bool expanded) {
+    if (m_expanded == expanded) return;
+    m_expanded = expanded;
+    if (m_title != nullptr) {
+      m_title->setMaxLines(expanded ? 0 : 1);
+    }
+  }
+
+  bool isExpanded() const noexcept { return m_expanded; }
 
   void bind(
       Renderer& renderer,
@@ -4230,8 +4476,14 @@ public:
       m_card->setBorder(pinned ? kNotchAccent : kNotchHairline, pinned ? 2.0F : 1.0F);
     }
 
-    // Update text content (single line only).
-    if (m_title != nullptr) m_title->setText(text);
+    // Update text content.
+    if (m_title != nullptr) {
+      m_title->setText(text);
+      // Reset to collapsed state on rebind.
+      m_expanded = false;
+      m_title->setMaxLines(1);
+      m_title->setEllipsize(TextEllipsize::End);
+    }
 
     // Update toggle track for pinned state.
     if (m_toggleTrack != nullptr) {
@@ -4257,6 +4509,7 @@ private:
     }
     if (m_title != nullptr) {
       m_title->setPosition(14.0F, 8.0F);
+      m_title->setSize(rowW - 220.0F, m_expanded ? rowH - 16.0F : rowH - 16.0F);
     }
     if (m_copyBtn != nullptr) {
       m_copyBtn->setPosition(840.0F, 1.0F);
@@ -4270,6 +4523,10 @@ private:
     if (m_toggleArea != nullptr) {
       m_toggleArea->setPosition(906.0F, 4.0F);
     }
+    if (m_textArea != nullptr) {
+      m_textArea->setPosition(14.0F, 0.0F);
+      m_textArea->setSize(rowW - 220.0F, rowH);
+    }
 
     InputArea::doLayout(renderer);
   }
@@ -4277,6 +4534,7 @@ private:
   float m_scale = 1.0F;
   std::size_t m_entryIndex = static_cast<std::size_t>(-1);
   bool m_pinned = false;
+  bool m_expanded = false;
   Box* m_card = nullptr;
   Label* m_title = nullptr;
   Button* m_copyBtn = nullptr;
@@ -4284,6 +4542,7 @@ private:
   Box* m_toggleTrack = nullptr;
   Box* m_toggleThumb = nullptr;
   InputArea* m_toggleArea = nullptr;
+  InputArea* m_textArea = nullptr;
 };
 
 class NotesListAdapter final : public VirtualGridAdapter {
@@ -5578,37 +5837,19 @@ void Bar::updateNotchContent(BarInstance& instance) {
     auto key = std::format("{:04d}-{:02d}-{:02d}", d.calYear, d.calMonth,
                            d.calSelectedDay > 0 ? d.calSelectedDay : 1);
     std::filesystem::path remindersPath = m_shelfDir.parent_path() / "calendar_reminders.json";
-    std::vector<std::string> reminders;
+    std::vector<CalReminder> reminders;
     {
       std::ifstream ifs(remindersPath);
       if (ifs) {
         std::string content((std::istreambuf_iterator<char>(ifs)),
                             std::istreambuf_iterator<char>());
-        std::size_t pos = 0;
-        while ((pos = content.find("\"" + key + "\"", pos)) != std::string::npos) {
-          std::size_t bracket = content.find('[', pos);
-          std::size_t endBracket = content.find(']', bracket);
-          if (bracket != std::string::npos && endBracket != std::string::npos) {
-            std::string itemsContent = content.substr(bracket + 1, endBracket - bracket - 1);
-            std::size_t itemPos = 0;
-            while ((itemPos = itemsContent.find('"', itemPos)) != std::string::npos) {
-              std::size_t endQuote = itemsContent.find('"', itemPos + 1);
-              if (endQuote != std::string::npos) {
-                reminders.emplace_back(itemsContent.substr(itemPos + 1, endQuote - itemPos - 1));
-                itemPos = endQuote + 1;
-              } else {
-                break;
-              }
-            }
-          }
-          pos = endBracket + 1;
-        }
+        reminders = parseCalRemindersForDate(content, key);
       }
     }
 
-    // Compute snapshot hash.
+    // Compute snapshot hash (text + timestamp, so edits/timestamps are tracked).
     std::string newHash;
-    for (const auto& r : reminders) newHash += r + ";";
+    for (const auto& r : reminders) newHash += r.text + "|" + r.createdAt + ";";
     if (newHash != d.calRemindersSnapshotHash) {
       d.calRemindersSnapshotHash = newHash;
 
@@ -5617,26 +5858,62 @@ void Bar::updateNotchContent(BarInstance& instance) {
         d.calReminderList->content()->removeChild(d.calReminderList->content()->children().front().get());
       }
       d.calReminderRows.clear();
+      d.calReminderTextLabels.clear();
+      d.calReminderExpanded.clear();
 
-      const float rowH = 22.0F;
-      const float rowGap = 4.0F;
-      d.calReminderList->content()->setGap(rowGap);
+      d.calReminderList->content()->setGap(4.0F);
       for (std::size_t i = 0; i < reminders.size(); ++i) {
+        const bool expanded = d.calReminderExpanded.contains(i);
+        const float rowH = expanded ? 88.0F : 44.0F;
+        // Row: [text + timestamp column] [trash button].
         auto row = ui::row({.align = FlexAlign::Center, .justify = FlexJustify::SpaceBetween,
-                            .paddingH = 12.0F, .fill = ColorSpec{.fixed = kNotchCard},
+                            .paddingH = 16.0F, .fill = ColorSpec{.fixed = kNotchCard},
                             .radius = 6.0F, .border = ColorSpec{.fixed = kNotchHairline},
                             .borderWidth = 1.0F, .width = 568.0F, .height = rowH});
         auto* rowPtr = static_cast<Flex*>(d.calReminderList->content()->addChild(std::move(row)));
         d.calReminderRows.push_back(rowPtr);
 
-        auto textLbl = ui::label({.text = reminders[i], .fontSize = 12.0F,
+        // Left column: reminder text on top, timestamp below.
+        auto col = ui::column({.align = FlexAlign::Start, .gap = 2.0F,
+                               .width = 440.0F});
+        auto* colPtr = static_cast<Flex*>(rowPtr->addChild(std::move(col)));
+
+        auto textLbl = ui::label({.text = reminders[i].text, .fontSize = 12.0F,
                                    .color = ColorSpec{.fixed = kNotchText},
-                                   .maxWidth = 500.0F, .maxLines = 1,
+                                   .maxWidth = 400.0F, .maxLines = expanded ? 0 : 1,
                                    .ellipsize = TextEllipsize::End});
-        rowPtr->addChild(std::move(textLbl));
+        auto* textLblPtr = static_cast<Label*>(colPtr->addChild(std::move(textLbl)));
+        d.calReminderTextLabels.push_back(textLblPtr);
+
+        // Text click area: toggles expanded/collapsed preview.
+        ui::InputAreaProps textAreaProps;
+        textAreaProps.width = 400.0F;
+        textAreaProps.height = expanded ? 72.0F : 28.0F;
+        textAreaProps.participatesInLayout = false;
+        textAreaProps.onClick = [this, &d, i](const InputArea::PointerData&) {
+          if (d.calReminderExpanded.contains(i)) {
+            d.calReminderExpanded.erase(i);
+          } else {
+            d.calReminderExpanded.insert(i);
+          }
+          d.calRemindersSnapshotHash = "0";
+        };
+        auto textArea = ui::inputArea(textAreaProps);
+        textArea->setPosition(0.0F, 0.0F);
+        colPtr->addChild(std::move(textArea));
+
+        std::string ts = formatCalReminderTimestamp(reminders[i].createdAt);
+        if (!ts.empty()) {
+          auto tsLbl = ui::label({.text = ts, .fontSize = 10.0F,
+                                   .color = ColorSpec{.fixed = kNotchTextMuted},
+                                   .maxWidth = 400.0F, .maxLines = 1,
+                                   .ellipsize = TextEllipsize::End});
+          colPtr->addChild(std::move(tsLbl));
+        }
 
         auto trashBtn = this->makeHoverButton(instance, "trash", nullptr,
-                                              [this, &d, key, reminderText = reminders[i]]() {
+                                              [this, &d, key, reminderText = reminders[i].text,
+                                               reminderTs = reminders[i].createdAt]() {
                                                 // Remove reminder from calendar_reminders.json.
                                                 std::filesystem::path trashRemindersPath =
                                                     m_shelfDir.parent_path() /
@@ -5650,73 +5927,28 @@ void Bar::updateNotchContent(BarInstance& instance) {
                                                         std::istreambuf_iterator<char>());
                                                   }
                                                 }
-                                                // Remove this date's entry entirely if it only had
-                                                // this one reminder; otherwise filter it out.
-                                                std::string keyPattern = "\"" + key + "\"";
-                                                std::size_t kpos = content.find(keyPattern);
-                                                if (kpos != std::string::npos) {
-                                                  // Find the items array for this key.
-                                                  std::size_t bracket = content.find('[', kpos);
-                                                  std::size_t endBracket =
-                                                      content.find(']', bracket);
-                                                  if (bracket != std::string::npos &&
-                                                      endBracket != std::string::npos) {
-                                                    std::string itemsContent =
-                                                        content.substr(bracket + 1,
-                                                                     endBracket -
-                                                                         bracket - 1);
-                                                    std::string filtered;
-                                                    std::size_t itemPos = 0;
-                                                    bool first = true;
-                                                    while ((itemPos =
-                                                                itemsContent.find('"',
-                                                                                  itemPos)) !=
-                                                           std::string::npos) {
-                                                      std::size_t endQuote =
-                                                          itemsContent.find('"', itemPos + 1);
-                                                      if (endQuote == std::string::npos)
-                                                        break;
-                                                      std::string itemText =
-                                                          itemsContent.substr(
-                                                              itemPos + 1,
-                                                              endQuote - itemPos - 1);
-                                                      if (itemText != reminderText) {
-                                                        if (!first)
-                                                          filtered += ", ";
-                                                        filtered += "\"" + itemText + "\"";
-                                                        first = false;
-                                                      }
-                                                      itemPos = endQuote + 1;
-                                                    }
-                                                    if (filtered.empty()) {
-                                                      // Remove the entire key entry.
-                                                      std::size_t commaAfter =
-                                                          content.find(',', endBracket);
-                                                      std::size_t commaBefore =
-                                                          content.rfind(',', kpos);
-                                                      if (commaAfter != std::string::npos &&
-                                                          commaAfter < content.size() - 1) {
-                                                        content.erase(kpos - 1,
-                                                                      commaAfter - kpos + 1);
-                                                      } else if (commaBefore != std::string::npos) {
-                                                        content.erase(commaBefore,
-                                                                      endBracket - commaBefore +
-                                                                          2);
-                                                      } else {
-                                                        content.erase(
-                                                            content.find('{', kpos > 100 ? kpos - 100 : 0),
-                                                            endBracket + 2);
-                                                      }
-                                                    } else {
-                                                      content.replace(bracket + 1,
-                                                                      endBracket - bracket - 1,
-                                                                      filtered);
-                                                    }
+                                                // Load all reminders, drop the matching one
+                                                // (by text + created_at), and save back.
+                                                std::map<std::string, std::vector<CalReminder>> all;
+                                                {
+                                                  std::ifstream ifs(trashRemindersPath);
+                                                  if (ifs) {
+                                                    std::string allContent(
+                                                        (std::istreambuf_iterator<char>(ifs)),
+                                                        std::istreambuf_iterator<char>());
+                                                    all = parseAllCalReminders(allContent);
                                                   }
                                                 }
+                                                auto& items = all[key];
+                                                items.erase(std::remove_if(items.begin(), items.end(),
+                                                    [&](const CalReminder& r) {
+                                                      return r.text == reminderText && r.createdAt == reminderTs;
+                                                    }),
+                                                    items.end());
+                                                if (items.empty()) all.erase(key);
                                                 std::ofstream ofs(trashRemindersPath);
                                                 if (ofs) {
-                                                  ofs << content;
+                                                  ofs << serializeCalReminders(all);
                                                 }
                                                 d.calRemindersSnapshotHash = "0";
                                               },
@@ -8527,64 +8759,35 @@ void Bar::buildNotchTabCalendar(BarInstance& instance) {
     auto key = std::format("{:04d}-{:02d}-{:02d}", d.calYear, d.calMonth, d.calSelectedDay);
     std::filesystem::path remindersPath = m_shelfDir.parent_path() / "calendar_reminders.json";
 
-    // Load existing reminders.
-    std::map<std::string, std::vector<std::string>> allReminders;
+    // Load existing reminders (handles both legacy plain-string and new object format).
+    std::map<std::string, std::vector<CalReminder>> allReminders;
     {
       std::ifstream ifs(remindersPath);
       if (ifs) {
         std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
         std::size_t pos = 0;
-        while ((pos = content.find("\"date\"", pos)) != std::string::npos) {
-          std::size_t colon = content.find(':', pos);
-          std::size_t q1 = content.find('"', colon + 1);
-          std::size_t q2 = content.find('"', q1 + 1);
-          if (q1 != std::string::npos && q2 != std::string::npos) {
-            std::string dateKey = content.substr(q1 + 1, q2 - q1 - 1);
-            std::size_t itemsPos = content.find("\"items\"", q2);
-            if (itemsPos != std::string::npos) {
-              std::size_t bracket = content.find('[', itemsPos);
-              std::size_t endBracket = content.find(']', bracket);
-              if (bracket != std::string::npos && endBracket != std::string::npos) {
-                std::string itemsContent = content.substr(bracket + 1, endBracket - bracket - 1);
-                std::size_t itemPos = 0;
-                while ((itemPos = itemsContent.find("\"text\"", itemPos)) != std::string::npos) {
-                  std::size_t ic = itemsContent.find(':', itemPos);
-                  std::size_t iq1 = itemsContent.find('"', ic + 1);
-                  std::size_t iq2 = itemsContent.find('"', iq1 + 1);
-                  if (iq1 != std::string::npos && iq2 != std::string::npos) {
-                    allReminders[dateKey].emplace_back(
-                        itemsContent.substr(iq1 + 1, iq2 - iq1 - 1));
-                  }
-                  itemPos = iq2 + 1;
-                }
-              }
-            }
+        while ((pos = content.find('"', pos)) != std::string::npos) {
+          std::size_t kend = content.find('"', pos + 1);
+          if (kend == std::string::npos) break;
+          std::string candidate = content.substr(pos + 1, kend - pos - 1);
+          std::size_t after = content.find(':', kend + 1);
+          if (after != std::string::npos && content.find('[', after) != std::string::npos &&
+              candidate.size() == 10 && candidate[4] == '-' && candidate[7] == '-') {
+            auto items = parseCalRemindersForDate(content, candidate);
+            if (!items.empty()) allReminders.emplace(candidate, std::move(items));
           }
-          pos = q2 + 1;
+          pos = kend + 1;
         }
       }
     }
 
-    // Add new reminder.
-    allReminders[key].push_back(trimmed);
+    // Add new reminder with creation timestamp.
+    allReminders[key].push_back(CalReminder{.text = trimmed, .createdAt = currentUtcIso8601()});
 
-    // Save back.
+    // Save back in the new object format (migrates legacy entries on write).
     std::ofstream ofs(remindersPath);
     if (ofs) {
-      ofs << "{\n";
-      std::size_t entryIdx = 0;
-      for (const auto& [dateKey, items] : allReminders) {
-        ofs << "  \"" << dateKey << "\": [";
-        for (std::size_t i = 0; i < items.size(); ++i) {
-          ofs << "\"" << items[i] << "\"";
-          if (i + 1 < items.size()) ofs << ", ";
-        }
-        ofs << "]";
-        if (entryIdx + 1 < allReminders.size()) ofs << ",";
-        ofs << "\n";
-        ++entryIdx;
-      }
-      ofs << "}\n";
+      ofs << serializeCalReminders(allReminders);
     }
 
     d.calReminderInput->setValue("");
@@ -8598,8 +8801,10 @@ void Bar::buildNotchTabCalendar(BarInstance& instance) {
   });
   d.calReminderInput = static_cast<Input*>(t->addChild(std::move(reminderInput)));
   d.calReminderList = static_cast<ScrollView*>(t->addChild(ui::scrollView({
-                                                             .contentScale = scale,
-                                                             .width = 568.0F, .height = 96.0F,
+                                                              .contentScale = scale,
+                                                              .scrollbarVisible = false,
+                                                              .reserveScrollbarGutter = true,
+                                                              .width = 568.0F, .height = 96.0F,
                                                              .configure = [](ScrollView& sv) {
                                                                sv.clearFill();
                                                                sv.clearBorder();
@@ -8662,9 +8867,9 @@ void Bar::rebuildNotchTabCalendarDayGrid(BarInstance& instance) {
     const float cellCenterX = x + cellW * 0.5F;
     const float cellCenterY = y + cellH * 0.5F;
 
-    // Background pill: today = white, selected non-today = #222225.
+    // Background pill: today = white, selected non-today = white too.
     if (isSelected || isToday) {
-      ColorSpec pillFill = isToday ? ColorSpec{.fixed = rgbHex(0xFFFFFF)} : ColorSpec{.fixed = kNotchPill};
+      ColorSpec pillFill = ColorSpec{.fixed = rgbHex(0xFFFFFF)};
       if (isToday) {
         // Compact today pill centered exactly behind the day number.
         auto pill = ui::box({.fill = pillFill, .radius = 6.0F,
@@ -8674,16 +8879,17 @@ void Bar::rebuildNotchTabCalendarDayGrid(BarInstance& instance) {
         d.calDayCells.push_back(t->addChild(std::move(pill)));
       } else {
         auto pill = ui::box({.fill = pillFill, .radius = 6.0F,
-                             .width = cellW - 4.0F, .height = cellH - 4.0F});
-        pill->setPosition(x + 2.0F, y + 2.0F);
+                             .width = todayPillW, .height = todayPillH});
+        pill->setPosition(cellCenterX - todayPillW * 0.5F,
+                          cellCenterY - todayPillH * 0.5F);
         d.calDayCells.push_back(t->addChild(std::move(pill)));
       }
     }
 
     auto dayNum = ui::label({.text = std::to_string(day), .fontSize = 12.0F,
                              .fontWeight = FontWeight::Bold,
-                             .color = ColorSpec{.fixed = isToday ? rgbHex(0x000000)
-                                                                   : (isSelected ? kNotchText : kNotchTextMuted)}});
+                             .color = ColorSpec{.fixed = (isToday || isSelected) ? rgbHex(0x000000)
+                                                                                  : kNotchTextMuted}});
     dayNum->measure(renderer);
     dayNum->setPosition(cellCenterX - dayNum->width() * 0.5F,
                         cellCenterY - dayNum->height() * 0.5F);
@@ -9720,14 +9926,15 @@ bool Bar::handleNotchPointerEvent(BarInstance& instance, const PointerEvent& eve
     return consumed;
   }
   case PointerEvent::Type::Axis:
-    // Clipboard tab: forward pointer wheel scrolling anywhere over the
-    // clipboard list area directly to ClipboardPanel's VirtualGridView so the
-    // user never has to touch the scrollbar.
+    // Clipboard tab: forward pointer axis events to the clipboard panel's
+    // ScrollView via the input dispatcher so two-finger touchpad scrolling works.
     if (instance.notchActiveTab == 2 && m_clipboardPanel != nullptr &&
         sy >= kNotchContentY && sy <= kNotchContentY + kNotchContentH &&
         sx >= kNotchContentX && sx <= kNotchContentX + kNotchContentW) {
-      m_clipboardPanel->scrollBy(-static_cast<float>(event.axisValue) * 40.0F);
-      return true;
+      return instance.inputDispatcher.pointerAxis(
+          sx, sy, event.axis, event.axisSource, event.axisValue, event.axisDiscrete,
+          event.axisValue120, event.axisLines, event.axisGestureSerial
+      );
     }
     // Alerts tab: forward pointer wheel scrolling anywhere over the
     // notification list area, invalidating so updateNotchContent() re-renders.
@@ -9758,15 +9965,15 @@ bool Bar::handleNotchPointerEvent(BarInstance& instance, const PointerEvent& eve
       d.shelfSnapshotHash = "0"; // force immediate re-render
       return true;
     }
-    // Notes tab: forward pointer wheel scrolling over the notes list area (surface y = 156..306).
+    // Notes tab: forward pointer axis events to the notes grid's ScrollView
+    // via the input dispatcher so two-finger touchpad scrolling works.
     if (instance.notchActiveTab == 5 &&
         sy >= kNotchContentY + 52.0F && sy <= kNotchContentY + kNotchContentH &&
         sx >= kNotchContentX && sx <= kNotchContentX + kNotchContentW) {
-      auto& d = instance.notchDashboard;
-      if (d.notesGrid != nullptr) {
-        d.notesGrid->scrollView().scrollBy(static_cast<float>(event.axisValue));
-      }
-      return true;
+      return instance.inputDispatcher.pointerAxis(
+          sx, sy, event.axis, event.axisSource, event.axisValue, event.axisDiscrete,
+          event.axisValue120, event.axisLines, event.axisGestureSerial
+      );
     }
     // Home tab Column 4: Bluetooth device list vertical scroll.
     if (instance.notchActiveTab == 0 && m_bluetooth != nullptr &&
@@ -9827,6 +10034,16 @@ bool Bar::handleNotchPointerEvent(BarInstance& instance, const PointerEvent& eve
       }
       // Force immediate re-render with new scroll offset.
       return true;
+    }
+    // Calendar tab: forward pointer axis events to the reminders ScrollView's
+    // input dispatcher so two-finger touchpad scrolling works.
+    if (instance.notchActiveTab == 6 &&
+        sy >= kNotchContentY && sy <= kNotchContentY + kNotchContentH &&
+        sx >= kNotchContentX && sx <= kNotchContentX + kNotchContentW) {
+      return instance.inputDispatcher.pointerAxis(
+          sx, sy, event.axis, event.axisSource, event.axisValue, event.axisDiscrete,
+          event.axisValue120, event.axisLines, event.axisGestureSerial
+      );
     }
     return false;
   }

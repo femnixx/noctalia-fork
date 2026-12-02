@@ -739,6 +739,9 @@ namespace ui {
     if (props.scrollbarVisible.has_value()) {
       control->setScrollbarVisible(*props.scrollbarVisible);
     }
+    if (props.reserveScrollbarGutter.has_value()) {
+      control->setReserveScrollbarGutter(*props.reserveScrollbarGutter);
+    }
     if (props.viewportPaddingH.has_value()) {
       control->setViewportPaddingH(*props.viewportPaddingH);
     }

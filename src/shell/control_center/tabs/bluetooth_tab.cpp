@@ -811,6 +811,40 @@ void BluetoothTab::rebuildDeviceList(Renderer& renderer) {
 
     adapterCard->addChild(std::move(visibleRow));
 
+    // Rescan row: spinner + rescan button.
+    auto rescanRow = ui::row(
+        {.align = FlexAlign::Center,
+         .gap = Style::spaceSm * scale,
+         .minHeight = Style::controlHeightSm * scale,
+         .maxHeight = Style::controlHeightSm * scale},
+        ui::spinner({
+            .out = &m_scanSpinner,
+            .color = colorSpecFromRole(ColorRole::Primary),
+            .spinnerSize = Style::baseGlyphSize * scale,
+            .visible = false,
+        }),
+        ui::button({
+            .out = &m_rescanButton,
+            .text = i18n::tr("control-center.bluetooth.rescan"),
+            .glyph = "refresh",
+            .glyphSize = Style::baseGlyphSize * scale,
+            .variant = ButtonVariant::Ghost,
+            .padding = Style::spaceXs * scale,
+            .radius = Style::scaledRadiusSm(scale),
+            .onClick = [this] {
+              if (m_service == nullptr) {
+                return;
+              }
+              m_discoveryLease = DiscoveryLease::Pending;
+              m_service->startDiscovery();
+              m_discoveryTimer.start(kDiscoveryTimeout, [this] {
+                stopRequestedDiscovery();
+              });
+            },
+        })
+    );
+    adapterCard->addChild(std::move(rescanRow));
+
     m_adapterCard = adapterCard.get();
     m_list->addChild(std::move(adapterCard));
   }
