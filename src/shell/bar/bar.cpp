@@ -5612,29 +5612,25 @@ void Bar::updateNotchContent(BarInstance& instance) {
     if (newHash != d.calRemindersSnapshotHash) {
       d.calRemindersSnapshotHash = newHash;
 
-      // Clear old rows.
-      for (auto* row : d.calReminderRows) {
-        d.calReminderList->removeChild(row);
+      // Clear ALL children of the scroll view content (rows + trash buttons).
+      while (!d.calReminderList->content()->children().empty()) {
+        d.calReminderList->content()->removeChild(d.calReminderList->content()->children().front().get());
       }
       d.calReminderRows.clear();
 
-      const float rowY0 = 0.0F;
       const float rowH = 22.0F;
-      const float rowGap = 4.0F;
       for (std::size_t i = 0; i < reminders.size(); ++i) {
-        const float y = rowY0 + static_cast<float>(i) * (rowH + rowGap);
-        auto row = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
-                            .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
-                            .radius = 6.0F, .width = 568.0F, .height = rowH});
-        row->setPosition(0.0F, y);
-        auto* rowPtr = static_cast<Box*>(d.calReminderList->addChild(std::move(row)));
+        auto row = ui::row({.align = FlexAlign::Center, .justify = FlexJustify::SpaceBetween,
+                            .paddingH = 12.0F, .fill = ColorSpec{.fixed = kNotchCard},
+                            .radius = 6.0F, .border = ColorSpec{.fixed = kNotchHairline},
+                            .borderWidth = 1.0F, .width = 568.0F, .height = rowH});
+        auto* rowPtr = static_cast<Flex*>(d.calReminderList->content()->addChild(std::move(row)));
         d.calReminderRows.push_back(rowPtr);
 
         auto textLbl = ui::label({.text = reminders[i], .fontSize = 12.0F,
                                    .color = ColorSpec{.fixed = kNotchText},
                                    .maxWidth = 500.0F, .maxLines = 1,
                                    .ellipsize = TextEllipsize::End});
-        textLbl->setPosition(12.0F, y + (rowH - 12.0F) * 0.5F);
         rowPtr->addChild(std::move(textLbl));
 
         auto trashBtn = this->makeHoverButton(instance, "trash", nullptr,
@@ -5723,8 +5719,7 @@ void Bar::updateNotchContent(BarInstance& instance) {
                                                 d.calRemindersSnapshotHash = "0";
                                               },
                                               22.0F, 22.0F);
-        trashBtn->setPosition(540.0F, y + (rowH - 22.0F) * 0.5F);
-        d.calReminderList->addChild(std::move(trashBtn));
+        rowPtr->addChild(std::move(trashBtn));
       }
     }
   }
@@ -8417,6 +8412,7 @@ void Bar::buildNotchTabNotes(BarInstance& instance) {
 void Bar::buildNotchTabCalendar(BarInstance& instance) {
   auto& d = instance.notchDashboard;
   Node* t = d.tabs[6];
+  const float scale = static_cast<float>(instance.scale);
   auto now = std::chrono::system_clock::now();
   std::time_t nowTime = std::chrono::system_clock::to_time_t(now);
   std::tm tm = *std::localtime(&nowTime);
@@ -8427,7 +8423,6 @@ void Bar::buildNotchTabCalendar(BarInstance& instance) {
   // Day grid container: create early so navigation buttons sit on top.
   d.calGrid = static_cast<Node*>(t->addChild(ui::node({.x = 16.0F, .y = 6.0F,
                                                        .width = 340.0F, .height = 192.0F})));
-  rebuildNotchTabCalendarDayGrid(instance);
 
   // Left card: monthly calendar grid.
   auto leftCard = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
@@ -8485,6 +8480,9 @@ void Bar::buildNotchTabCalendar(BarInstance& instance) {
                         44.0F);
     t->addChild(std::move(dayLbl));
   }
+
+  // Day grid: rebuild via helper so month navigation can refresh it.
+  rebuildNotchTabCalendarDayGrid(instance);
 
   // Right card: selected date + reminders.
   auto rightCard = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
@@ -8596,9 +8594,15 @@ void Bar::buildNotchTabCalendar(BarInstance& instance) {
     instance.inputDispatcher.setFocus(reminderInputArea);
   });
   d.calReminderInput = static_cast<Input*>(t->addChild(std::move(reminderInput)));
-  d.calReminderList = static_cast<Node*>(t->addChild(ui::node({.x = 384.0F, .y = 92.0F,
-                                                               .width = 568.0F, .height = 96.0F,
-                                                               .clipChildren = true})));
+  d.calReminderList = static_cast<ScrollView*>(t->addChild(ui::scrollView({
+                                                             .contentScale = scale,
+                                                             .width = 568.0F, .height = 96.0F,
+                                                             .configure = [](ScrollView& sv) {
+                                                               sv.clearFill();
+                                                               sv.clearBorder();
+                                                             },
+                                                           })));
+  d.calReminderList->setPosition(384.0F, 92.0F);
 }
 
 void Bar::rebuildNotchTabCalendarDayGrid(BarInstance& instance) {

@@ -11,6 +11,7 @@
 #include "shell/wayland/layer_surface.h"
 #include "system/icon_resolver.h"
 #include "ui/signal.h"
+#include "ui/controls/scroll_view.h"
 
 #include <chrono>
 #include <cstdint>
@@ -258,8 +259,8 @@ struct NotchDashboard {
   Flex* calNextBtn = nullptr;
   Input* calReminderInput = nullptr;
   Node* calReminderInputPill = nullptr;
-  Node* calReminderList = nullptr;
-  std::vector<Node*> calReminderRows;
+  ScrollView* calReminderList = nullptr;
+  std::vector<Flex*> calReminderRows;
   std::vector<Node*> calDayCells;
   std::string calRemindersSnapshotHash;
 
