@@ -4353,7 +4353,7 @@ public:
   NoteRow(float scale) : m_scale(scale) {
     setVisible(false);
 
-    // Card background: full-width compact row, 36px tall, 10px radius.
+    // Card background: slim compact row, 10px radius.
     addChild(
         ui::box({
             .out = &m_card,
@@ -4364,29 +4364,39 @@ public:
         })
     );
 
-    // Single-line note text label, vertically centered in the 36px row.
+    // Note text: single line, left aligned with padding, vertically centered.
     m_title = static_cast<Label*>(addChild(ui::label({
         .out = &m_title,
         .text = "",
-        .fontSize = 13.0F,
-        .fontWeight = FontWeight::Normal,
+        .fontSize = kNotesTitleFontSize * scale,
+        .fontWeight = FontWeight::SemiBold,
         .color = ColorSpec{.fixed = kNotchText},
-        .maxWidth = 790.0F,
+        .maxWidth = 700.0F,
         .maxLines = 1,
         .ellipsize = TextEllipsize::End,
         .configure = [](Label& label) { label.setHitTestVisible(false); },
+    })));
+
+    // Image preview thumbnail (shown when note contains an image).
+    m_imageThumb = static_cast<Box*>(addChild(ui::box({
+        .out = &m_imageThumb,
+        .fill = ColorSpec{.fixed = kNotchCard},
+        .border = ColorSpec{.fixed = kNotchHairline},
+        .borderWidth = 1.0F,
+        .radius = 6.0F * scale,
+        .visible = false,
     })));
 
     // Copy button (right side).
     m_copyBtn = static_cast<Button*>(addChild(ui::button({
         .out = &m_copyBtn,
         .glyph = "copy",
-        .glyphSize = 14.0F,
+        .glyphSize = Style::baseGlyphSize * scale,
         .variant = ButtonVariant::Ghost,
-        .minWidth = 26.0F,
-        .minHeight = 26.0F,
-        .padding = 0.0F,
-        .radius = 6.0F,
+        .minWidth = Style::controlHeightSm * scale,
+        .minHeight = Style::controlHeightSm * scale,
+        .padding = Style::spaceXs * scale,
+        .radius = Style::scaledRadiusSm(scale),
         .onClick = [this]() { if (onCopy) onCopy(); },
     })));
 
@@ -4394,12 +4404,12 @@ public:
     m_trashBtn = static_cast<Button*>(addChild(ui::button({
         .out = &m_trashBtn,
         .glyph = "trash",
-        .glyphSize = 14.0F,
+        .glyphSize = Style::baseGlyphSize * scale,
         .variant = ButtonVariant::Ghost,
-        .minWidth = 26.0F,
-        .minHeight = 26.0F,
-        .padding = 0.0F,
-        .radius = 6.0F,
+        .minWidth = Style::controlHeightSm * scale,
+        .minHeight = Style::controlHeightSm * scale,
+        .padding = Style::spaceXs * scale,
+        .radius = Style::scaledRadiusSm(scale),
         .onClick = [this]() { if (onTrash) onTrash(); },
     })));
 
@@ -4446,7 +4456,7 @@ public:
   void setOnTrash(std::function<void()> cb) { onTrash = std::move(cb); }
   void setOnToggle(std::function<void()> cb) { onToggle = std::move(cb); }
 
-    void setExpanded(bool expanded) {
+  void setExpanded(bool expanded) {
     if (m_expanded == expanded) return;
     m_expanded = expanded;
     if (m_title != nullptr) {
@@ -4485,14 +4495,14 @@ public:
       m_title->setEllipsize(TextEllipsize::End);
     }
 
-    // Update toggle track for pinned state.
+    // Toggle track for pinned state.
     if (m_toggleTrack != nullptr) {
       m_toggleTrack->setFill(pinned ? ColorSpec{.fixed = rgbHex(0x5B9BFF)} : ColorSpec{.fixed = kNotchHairline});
     }
 
-    // Update toggle thumb position for pinned state.
+    // Toggle thumb position for pinned state.
     if (m_toggleThumb != nullptr) {
-      m_toggleThumb->setPosition(pinned ? 924.0F : 908.0F, 7.0F);
+      m_toggleThumb->setPosition(pinned ? width - 30.0F : width - 46.0F, 1.0F);
     }
 
     // Layout internal elements.
@@ -4507,22 +4517,48 @@ private:
       m_card->setPosition(0.0F, 0.0F);
       m_card->setSize(rowW, rowH);
     }
+
+    // Layout text: left-aligned, vertically centered in the row.
     if (m_title != nullptr) {
-      m_title->setPosition(14.0F, 8.0F);
-      m_title->setSize(rowW - 220.0F, m_expanded ? rowH - 16.0F : rowH - 16.0F);
+      m_title->measure(renderer);
+      float textH = m_title->height();
+      float textY = (rowH - textH) * 0.5F;
+      m_title->setPosition(14.0F, textY);
+      m_title->setSize(std::max(100.0F, rowW - 220.0F), textH);
+    }
+
+    // Layout image thumbnail: between text and buttons.
+    if (m_imageThumb != nullptr) {
+      float thumbSize = 20.0F * m_scale;
+      m_imageThumb->setPosition(rowW - thumbSize - Style::spaceXs * m_scale - 100.0F, (rowH - thumbSize) * 0.5F);
+      m_imageThumb->setSize(thumbSize, thumbSize);
+    }
+
+    // Layout action buttons on the right edge, vertically centered.
+    float btnSize = Style::controlHeightSm * m_scale;
+    float btnX = rowW - 100.0F;
+    if (m_trashBtn != nullptr) {
+      m_trashBtn->setPosition(btnX, (rowH - btnSize) * 0.5F);
+      m_trashBtn->setSize(btnSize, btnSize);
+      btnX -= btnSize + Style::spaceXs * m_scale;
     }
     if (m_copyBtn != nullptr) {
-      m_copyBtn->setPosition(840.0F, 1.0F);
+      m_copyBtn->setPosition(btnX, (rowH - btnSize) * 0.5F);
+      m_copyBtn->setSize(btnSize, btnSize);
     }
-    if (m_trashBtn != nullptr) {
-      m_trashBtn->setPosition(872.0F, 1.0F);
-    }
+
+    // Toggle track and thumb on far right.
     if (m_toggleTrack != nullptr) {
-      m_toggleTrack->setPosition(906.0F, 4.0F);
+      m_toggleTrack->setPosition(rowW - 42.0F, 1.0F);
+    }
+    if (m_toggleThumb != nullptr) {
+      m_toggleThumb->setPosition(m_pinned ? rowW - 30.0F : rowW - 46.0F, 1.0F);
     }
     if (m_toggleArea != nullptr) {
-      m_toggleArea->setPosition(906.0F, 4.0F);
+      m_toggleArea->setPosition(rowW - 42.0F, 1.0F);
     }
+
+    // Text click area covers text region.
     if (m_textArea != nullptr) {
       m_textArea->setPosition(14.0F, 0.0F);
       m_textArea->setSize(rowW - 220.0F, rowH);
@@ -4537,6 +4573,7 @@ private:
   bool m_expanded = false;
   Box* m_card = nullptr;
   Label* m_title = nullptr;
+  Box* m_imageThumb = nullptr;
   Button* m_copyBtn = nullptr;
   Button* m_trashBtn = nullptr;
   Box* m_toggleTrack = nullptr;
