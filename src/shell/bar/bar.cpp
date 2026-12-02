@@ -4336,7 +4336,7 @@ std::string shellQuote(const std::string& s) {
 // Notes VirtualGridView tile (row) and adapter for smooth scrolling.
 // Mirrors the ClipboardListRow / ClipboardListAdapter pattern from clipboard_panel.cpp.
 // ---------------------------------------------------------------------------
-constexpr float kNotesRowHeight = 28.0F; // Thin compact row height
+constexpr float kNotesRowHeight = 22.0F; // Slim compact row height
 constexpr float kNotesCardWidth = 952.0F;
 constexpr float kNotesCardHeight = 26.0F;
 constexpr float kNotesIconSize = 16.0F;
@@ -8621,10 +8621,10 @@ void Bar::buildNotchTabNotes(BarInstance& instance) {
           .cellHeight = kNotesRowHeight * scale,
           .squareCells = false,
           .columnGap = 0.0F,
-          .rowGap = 4.0F * scale,
+          .rowGap = 2.0F * scale,
           .overscanRows = kNotesOverscanRows,
           .itemCursorShape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
-          .scrollbarVisible = true,
+          .scrollbarVisible = false,
           .scrollCardStyleScale = std::nullopt,
           .adapter = d.notesAdapter,
           .flexGrow = 1.0F,
