@@ -8627,6 +8627,7 @@ void Bar::buildNotchTabNotes(BarInstance& instance) {
           .scrollbarVisible = false,
           .scrollCardStyleScale = std::nullopt,
           .adapter = d.notesAdapter,
+          .width = 952.0F,
           .flexGrow = 1.0F,
       })
   ));
