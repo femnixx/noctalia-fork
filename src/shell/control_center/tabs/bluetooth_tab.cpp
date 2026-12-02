@@ -428,6 +428,11 @@ void BluetoothTab::doUpdate(Renderer& renderer) {
 
 void BluetoothTab::setActive(bool active) {
   if (active) {
+    // Re-sync all managed objects from BlueZ so paired (but not connected)
+    // devices are present in the device list.
+    if (m_service != nullptr) {
+      m_service->refresh();
+    }
     // Auto-start discovery when the tab becomes visible so devices appear
     // without requiring the user to manually click Rescan.
     if (m_service != nullptr && m_service->state().powered && m_service->state().adapterPresent) {
