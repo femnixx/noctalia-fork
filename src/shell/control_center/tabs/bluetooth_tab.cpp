@@ -427,7 +427,17 @@ void BluetoothTab::doUpdate(Renderer& renderer) {
 }
 
 void BluetoothTab::setActive(bool active) {
-  if (!active) {
+  if (active) {
+    // Auto-start discovery when the tab becomes visible so devices appear
+    // without requiring the user to manually click Rescan.
+    if (m_service != nullptr && m_service->state().powered && m_service->state().adapterPresent) {
+      m_discoveryLease = DiscoveryLease::Pending;
+      m_service->startDiscovery();
+      m_discoveryTimer.start(kDiscoveryTimeout, [this] {
+        stopRequestedDiscovery();
+      });
+    }
+  } else {
     stopRequestedDiscovery();
   }
 }
