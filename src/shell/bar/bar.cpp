@@ -5619,11 +5619,16 @@ void Bar::updateNotchContent(BarInstance& instance) {
       d.calReminderRows.clear();
 
       const float rowH = 22.0F;
+      const float rowGap = 4.0F;
+      float rowY = 0.0F;
       for (std::size_t i = 0; i < reminders.size(); ++i) {
         auto row = ui::row({.align = FlexAlign::Center, .justify = FlexJustify::SpaceBetween,
                             .paddingH = 12.0F, .fill = ColorSpec{.fixed = kNotchCard},
                             .radius = 6.0F, .border = ColorSpec{.fixed = kNotchHairline},
                             .borderWidth = 1.0F, .width = 568.0F, .height = rowH});
+        row->setParticipatesInLayout(false);
+        row->setPosition(0.0F, rowY);
+        rowY += rowH + rowGap;
         auto* rowPtr = static_cast<Flex*>(d.calReminderList->content()->addChild(std::move(row)));
         d.calReminderRows.push_back(rowPtr);
 
@@ -5722,6 +5727,8 @@ void Bar::updateNotchContent(BarInstance& instance) {
         rowPtr->addChild(std::move(trashBtn));
       }
       d.calReminderList->layout(instance.surface->renderTarget().renderer());
+      // Set content extent so ScrollView can scroll through all rows.
+      d.calReminderList->content()->setSize(568.0F, rowY);
     }
   }
 
