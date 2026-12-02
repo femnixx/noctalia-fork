@@ -5721,6 +5721,7 @@ void Bar::updateNotchContent(BarInstance& instance) {
                                               22.0F, 22.0F);
         rowPtr->addChild(std::move(trashBtn));
       }
+      d.calReminderList->layout(instance.surface->renderTarget().renderer());
     }
   }
 
