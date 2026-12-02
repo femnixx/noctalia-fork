@@ -5706,7 +5706,7 @@ void Bar::updateNotchContent(BarInstance& instance) {
                                                                           2);
                                                       } else {
                                                         content.erase(
-                                                            content.find('{', kpos - 100),
+                                                            content.find('{', kpos > 100 ? kpos - 100 : 0),
                                                             endBracket + 2);
                                                       }
                                                     } else {
@@ -8424,6 +8424,11 @@ void Bar::buildNotchTabCalendar(BarInstance& instance) {
   d.calMonth = tm.tm_mon + 1;
   d.calSelectedDay = tm.tm_mday;
 
+  // Day grid container: create early so navigation buttons sit on top.
+  d.calGrid = static_cast<Node*>(t->addChild(ui::node({.x = 16.0F, .y = 6.0F,
+                                                       .width = 340.0F, .height = 192.0F})));
+  rebuildNotchTabCalendarDayGrid(instance);
+
   // Left card: monthly calendar grid.
   auto leftCard = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
                            .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
@@ -8449,7 +8454,7 @@ void Bar::buildNotchTabCalendar(BarInstance& instance) {
   }
 
   d.calMonthLabel = static_cast<Label*>(t->addChild(ui::label({.text = "", .fontSize = 13.0F,
-                                                               .color = ColorSpec{.fixed = kNotchText}})));
+                                                                .color = ColorSpec{.fixed = kNotchText}})));
   d.calMonthLabel->setPosition(54.0F, 15.0F);
 
   {
@@ -8480,12 +8485,6 @@ void Bar::buildNotchTabCalendar(BarInstance& instance) {
                         44.0F);
     t->addChild(std::move(dayLbl));
   }
-
-  // Day grid: rebuild via helper so month navigation can refresh it.
-  rebuildNotchTabCalendarDayGrid(instance);
-
-  d.calGrid = static_cast<Node*>(t->addChild(ui::node({.x = 16.0F, .y = 6.0F,
-                                                       .width = 340.0F, .height = 192.0F})));
 
   // Right card: selected date + reminders.
   auto rightCard = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
@@ -9026,8 +9025,8 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
   searchPill->setPosition(460.0F, 12.0F);
   t->addChild(std::move(searchPill));
 
-  // Search magnifying-glass glyph (x = 470, y = 19 inside pill at y=12).
-  auto searchGlyph = ui::glyph({.glyph = "magnifying-glass", .glyphSize = 14.0F,
+  // Search glyph (x = 470, y = 19 inside pill at y=12).
+  auto searchGlyph = ui::glyph({.glyph = "search", .glyphSize = 14.0F,
                                  .color = ColorSpec{.fixed = kNotchTextMuted}});
   searchGlyph->setPosition(470.0F, 19.0F);
   t->addChild(std::move(searchGlyph));
@@ -9039,7 +9038,7 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
       .width = 192.0F, .height = 28.0F,
       .onChange = [this, &d](const std::string& value) { d.btSearchText = value; },
   })));
-  d.btSearchInput->setPosition(490.0F, 12.0F);
+  d.btSearchInput->setPosition(479.0F, 12.0F);
   d.btSearchInput->setValue(d.btSearchText);
   d.btSearchInput->layout(renderer);
 
@@ -9057,27 +9056,39 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
     pill->setPosition(860.0F, 12.0F);
     t->addChild(std::move(pill));
 
-    auto scanGlyph = ui::glyph({.glyph = "refresh", .glyphSize = 14.0F,
+    auto scanGlyph = ui::glyph({.glyph = "bluetooth", .glyphSize = 14.0F,
                                  .color = ColorSpec{.fixed = kNotchText}});
-    scanGlyph->setPosition(876.0F, 19.0F);
+    auto* scanGlyphPtr = scanGlyph.get();
+    scanGlyph->measure(renderer);
     t->addChild(std::move(scanGlyph));
 
     auto scanLabel = static_cast<Label*>(t->addChild(ui::label({.text = "Scan",
                                                                    .fontSize = 13.0F,
                                                                    .color = ColorSpec{.fixed = kNotchText}})));
-    scanLabel->setPosition(896.0F, 18.0F);
+    scanLabel->measure(renderer);
+    const float scanGap = 6.0F;
+    const float scanGroupW = scanGlyphPtr->width() + scanGap + scanLabel->width();
+    const float scanStartX = 860.0F + (92.0F - scanGroupW) * 0.5F;
+    scanGlyphPtr->setPosition(scanStartX, 19.0F);
+    scanLabel->setPosition(scanStartX + scanGlyphPtr->width() + scanGap, 18.0F);
 
     auto scanArea = ui::inputArea({.x = 860.0F, .y = 12.0F, .width = 92.0F, .height = 28.0F,
                                     .onClick = notchVoidClick([this]() {
-                                      if (m_bluetooth != nullptr) {
-                                        kLog.info("bluetooth scan triggered");
-                                        if (!m_bluetooth->state().powered) {
-                                          kLog.info("bluetooth powering on before scan");
-                                          m_bluetooth->setPowered(true);
-                                          return;
-                                        }
-                                        m_bluetooth->startDiscovery();
+                                      if (m_bluetooth == nullptr) {
+                                        return;
                                       }
+                                      if (!m_bluetooth->state().powered) {
+                                        kLog.info("bluetooth powering on before scan");
+                                        m_bluetooth->setPowered(true);
+                                        return;
+                                      }
+                                      if (m_bluetooth->state().discovering) {
+                                        kLog.info("bluetooth stopping discovery");
+                                        m_bluetooth->stopDiscovery();
+                                        return;
+                                      }
+                                      kLog.info("bluetooth scan triggered");
+                                      m_bluetooth->startDiscovery();
                                     })});
     d.btScanArea = static_cast<InputArea*>(scanArea.get());
     t->addChild(std::move(scanArea));

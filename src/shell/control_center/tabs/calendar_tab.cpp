@@ -122,14 +122,18 @@ std::unique_ptr<Flex> CalendarTab::create() {
 
   auto header = ui::row({
       .out = &m_header,
-      .align = FlexAlign::Center,
+      .align = FlexAlign::Stretch,
       .justify = FlexJustify::SpaceBetween,
       .gap = Style::spaceSm * scale,
       .minHeight = kCalendarHeaderHeight * scale,
   });
 
-  auto previousSlot = ui::row(
-      {.out = &m_previousSlot, .align = FlexAlign::Center, .justify = FlexJustify::Center},
+  ui::InputAreaProps previousNavProps;
+  previousNavProps.flexGrow = 1.0F;
+  previousNavProps.onClick = [this](const InputArea::PointerData&) { changeMonthBy(-1); };
+  auto previousNav = ui::inputArea(std::move(previousNavProps));
+  previousNav->addChild(ui::row(
+      {.align = FlexAlign::Center, .justify = FlexJustify::Center},
       ui::button({
           .out = &m_previousButton,
           .glyph = Style::rtl() ? "chevron-right" : "chevron-left",
@@ -138,8 +142,8 @@ std::unique_ptr<Flex> CalendarTab::create() {
           .minHeight = kCalendarNavButtonSize * scale,
           .onClick = [this] { changeMonthBy(-1); },
       })
-  );
-  header->addChild(std::move(previousSlot));
+  ));
+  header->addChild(std::move(previousNav));
 
   auto monthWrap = ui::column(
       {.out = &m_monthWrap, .align = FlexAlign::Center, .justify = FlexJustify::Center, .flexGrow = 1.0F},
@@ -153,8 +157,12 @@ std::unique_ptr<Flex> CalendarTab::create() {
   );
   header->addChild(std::move(monthWrap));
 
-  auto nextSlot = ui::row(
-      {.out = &m_nextSlot, .align = FlexAlign::Center, .justify = FlexJustify::Center},
+  ui::InputAreaProps nextNavProps;
+  nextNavProps.flexGrow = 1.0F;
+  nextNavProps.onClick = [this](const InputArea::PointerData&) { changeMonthBy(1); };
+  auto nextNav = ui::inputArea(std::move(nextNavProps));
+  nextNav->addChild(ui::row(
+      {.align = FlexAlign::Center, .justify = FlexJustify::Center},
       ui::button({
           .out = &m_nextButton,
           .glyph = Style::rtl() ? "chevron-left" : "chevron-right",
@@ -163,8 +171,8 @@ std::unique_ptr<Flex> CalendarTab::create() {
           .minHeight = kCalendarNavButtonSize * scale,
           .onClick = [this] { changeMonthBy(1); },
       })
-  );
-  header->addChild(std::move(nextSlot));
+  ));
+  header->addChild(std::move(nextNav));
 
   calendarCard->addChild(std::move(header));
 
