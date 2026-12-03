@@ -4340,7 +4340,7 @@ constexpr float kNotesRowHeight = 22.0F; // Slim compact row height
 constexpr float kNotesCardWidth = 952.0F;
 constexpr float kNotesCardHeight = 26.0F;
 constexpr float kNotesIconSize = 16.0F;
-constexpr float kNotesTitleFontSize = Style::fontSizeBody; // 14px, SemiBold
+constexpr float kNotesTitleFontSize = Style::fontSizeCaption; // 13px, Normal
 constexpr float kNotesTimestampFontSize = Style::fontSizeCaption; // 13px
 constexpr std::size_t kNotesOverscanRows = 3;
 
@@ -4369,7 +4369,7 @@ public:
         .out = &m_title,
         .text = "",
         .fontSize = kNotesTitleFontSize * scale,
-        .fontWeight = FontWeight::SemiBold,
+        .fontWeight = FontWeight::Normal,
         .color = ColorSpec{.fixed = kNotchText},
         .maxWidth = 700.0F,
         .maxLines = 1,
@@ -8638,7 +8638,6 @@ void Bar::buildNotchTabNotes(BarInstance& instance) {
   auto notesListFlex = ui::column({
       .align = FlexAlign::Stretch,
       .gap = 0.0F,
-      .clipChildren = true,
       .width = 952.0F,
       .height = 160.0F,
   });
@@ -8664,7 +8663,6 @@ void Bar::buildNotchTabNotes(BarInstance& instance) {
           .scrollbarVisible = false,
           .scrollCardStyleScale = std::nullopt,
           .adapter = d.notesAdapter,
-          .width = 952.0F,
           .flexGrow = 1.0F,
       })
   ));
