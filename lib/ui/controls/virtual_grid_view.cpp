@@ -40,7 +40,7 @@ protected:
 
   void doArrange(Renderer& /*renderer*/, const LayoutRect& rect) override {
     setPosition(rect.x, rect.y);
-    setSize(m_virtualWidth, m_virtualHeight);
+    setSize(rect.width, rect.height);
   }
 
 private:
