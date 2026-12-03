@@ -4340,7 +4340,7 @@ constexpr float kNotesRowHeight = 20.0F; // Slim compact row height
 constexpr float kNotesCardWidth = 952.0F;
 constexpr float kNotesCardHeight = 26.0F;
 constexpr float kNotesIconSize = 16.0F;
-constexpr float kNotesTitleFontSize = 11.0F; // Small normal font for notes
+constexpr float kNotesTitleFontSize = 10.0F; // Small normal font for notes
 constexpr float kNotesTimestampFontSize = Style::fontSizeCaption; // 13px
 constexpr std::size_t kNotesOverscanRows = 3;
 
@@ -4349,6 +4349,7 @@ public:
   std::function<void()> onCopy;
   std::function<void()> onTrash;
   std::function<void()> onToggle;
+  std::function<void()> onExpand;
 
   NoteRow(float scale) : m_scale(scale) {
     setVisible(false);
@@ -4377,26 +4378,27 @@ public:
         .configure = [](Label& label) { label.setHitTestVisible(false); },
     })));
 
-    // Image preview thumbnail (shown when note contains an image).
-    m_imageThumb = static_cast<Box*>(addChild(ui::box({
-        .out = &m_imageThumb,
-        .fill = ColorSpec{.fixed = kNotchCard},
-        .border = ColorSpec{.fixed = kNotchHairline},
-        .borderWidth = 1.0F,
-        .radius = 6.0F * scale,
+    // "Expand >" link: shown only when text is truncated (ellipsis active).
+    m_expandLink = static_cast<Label*>(addChild(ui::label({
+        .out = &m_expandLink,
+        .text = "Expand >",
+        .fontSize = kNotesTitleFontSize * scale,
+        .fontWeight = FontWeight::Normal,
+        .color = ColorSpec{.fixed = kNotchAccent},
         .visible = false,
+        .configure = [](Label& label) { label.setHitTestVisible(false); },
     })));
 
     // Copy button (right side).
     m_copyBtn = static_cast<Button*>(addChild(ui::button({
         .out = &m_copyBtn,
         .glyph = "copy",
-        .glyphSize = std::min(14.0F, Style::baseGlyphSize * m_scale),
+        .glyphSize = 12.0F * m_scale,
         .variant = ButtonVariant::Ghost,
-        .minWidth = Style::controlHeightSm * m_scale,
-        .minHeight = Style::controlHeightSm * m_scale,
-        .padding = Style::spaceXs * m_scale,
+        .padding = 0.0F,
         .radius = Style::scaledRadiusSm(m_scale),
+        .width = 20.0F * m_scale,
+        .height = 20.0F * m_scale,
         .onClick = [this]() { if (onCopy) onCopy(); },
     })));
 
@@ -4404,12 +4406,12 @@ public:
     m_trashBtn = static_cast<Button*>(addChild(ui::button({
         .out = &m_trashBtn,
         .glyph = "trash",
-        .glyphSize = std::min(14.0F, Style::baseGlyphSize * m_scale),
+        .glyphSize = 12.0F * m_scale,
         .variant = ButtonVariant::Ghost,
-        .minWidth = Style::controlHeightSm * m_scale,
-        .minHeight = Style::controlHeightSm * m_scale,
-        .padding = Style::spaceXs * m_scale,
+        .padding = 0.0F,
         .radius = Style::scaledRadiusSm(m_scale),
+        .width = 20.0F * m_scale,
+        .height = 20.0F * m_scale,
         .onClick = [this]() { if (onTrash) onTrash(); },
     })));
 
@@ -4445,26 +4447,23 @@ public:
         .onClick = [this](const InputArea::PointerData&) { if (onToggle) onToggle(); },
     })));
 
+    // Expand link click area (bottom of row).
+    m_expandArea = static_cast<InputArea*>(addChild(ui::inputArea({
+        .participatesInLayout = false,
+        .onClick = [this](const InputArea::PointerData&) { if (onExpand) onExpand(); },
+    })));
+
     // Text click area: toggles expanded/collapsed preview.
     m_textArea = static_cast<InputArea*>(addChild(ui::inputArea({
         .participatesInLayout = false,
         .onClick = [this](const InputArea::PointerData&) { setExpanded(!m_expanded); },
-    })));
-
-    // Expand/collapse indicator glyph (right end of text area).
-    m_expandIndicator = static_cast<Label*>(addChild(ui::label({
-        .out = &m_expandIndicator,
-        .text = "▾",
-        .fontSize = 10.0F * scale,
-        .fontWeight = FontWeight::Normal,
-        .color = ColorSpec{.fixed = kNotchTextMuted},
-        .configure = [](Label& label) { label.setHitTestVisible(false); },
     })));
   }
 
   void setOnCopy(std::function<void()> cb) { onCopy = std::move(cb); }
   void setOnTrash(std::function<void()> cb) { onTrash = std::move(cb); }
   void setOnToggle(std::function<void()> cb) { onToggle = std::move(cb); }
+  void setOnExpand(std::function<void()> cb) { onExpand = std::move(cb); }
 
   void setExpanded(bool expanded) {
     if (m_expanded == expanded) return;
@@ -4472,12 +4471,16 @@ public:
     if (m_title != nullptr) {
       m_title->setMaxLines(expanded ? 0 : 1);
     }
-    if (m_expandIndicator != nullptr) {
-      m_expandIndicator->setText(expanded ? "▴" : "▾");
-    }
   }
 
   bool isExpanded() const noexcept { return m_expanded; }
+
+  void setTruncated(bool truncated) {
+    if (m_expandLink != nullptr) {
+      m_expandLink->setVisible(truncated);
+      m_expandLink->setParticipatesInLayout(truncated);
+    }
+  }
 
   void bind(
       Renderer& renderer,
@@ -4486,7 +4489,8 @@ public:
       bool pinned,
       float width,
       float height,
-      std::size_t entryIndex
+      std::size_t entryIndex,
+      bool truncated
   ) {
     m_entryIndex = entryIndex;
     m_pinned = pinned;
@@ -4502,14 +4506,14 @@ public:
     // Update text content.
     if (m_title != nullptr) {
       m_title->setText(text);
-    // Reset to collapsed state on rebind.
-    m_expanded = false;
-    m_title->setMaxLines(1);
-    m_title->setEllipsize(TextEllipsize::End);
-    if (m_expandIndicator != nullptr) {
-      m_expandIndicator->setText("▾");
+      // Reset to collapsed state on rebind.
+      m_expanded = false;
+      m_title->setMaxLines(1);
+      m_title->setEllipsize(TextEllipsize::End);
     }
-    }
+
+    // Show/hide expand link based on truncation.
+    setTruncated(truncated);
 
     // Toggle track for pinned state.
     if (m_toggleTrack != nullptr) {
@@ -4518,7 +4522,7 @@ public:
 
     // Toggle thumb position for pinned state.
     if (m_toggleThumb != nullptr) {
-      m_toggleThumb->setPosition(pinned ? width - 30.0F : width - 46.0F, 1.0F);
+      m_toggleThumb->setPosition(m_pinned ? width - 30.0F : width - 46.0F, 1.0F);
     }
 
     // Layout internal elements.
@@ -4543,31 +4547,33 @@ private:
       m_title->setSize(std::max(100.0F, rowW - 220.0F), textH);
     }
 
-    // Layout expand indicator: right end of text area.
-    if (m_expandIndicator != nullptr) {
-      m_expandIndicator->measure(renderer);
-      float indicatorW = m_expandIndicator->width();
-      float indicatorH = m_expandIndicator->height();
-      float indicatorX = std::min(rowW - 280.0F - indicatorW - 4.0F, rowW - 290.0F);
-      float indicatorY = (rowH - indicatorH) * 0.5F;
-      m_expandIndicator->setPosition(indicatorX, indicatorY);
-      m_expandIndicator->setSize(indicatorW, indicatorH);
+    // Layout expand link: at bottom right of text area.
+    if (m_expandLink != nullptr && m_expandLink->visible()) {
+      m_expandLink->measure(renderer);
+      float linkW = m_expandLink->width();
+      float linkH = m_expandLink->height();
+      float linkX = rowW - linkW - 14.0F;
+      float linkY = rowH - linkH - 2.0F;
+      m_expandLink->setPosition(linkX, linkY);
+      m_expandLink->setSize(linkW, linkH);
     }
 
-    // Layout image thumbnail: between text and buttons.
-    if (m_imageThumb != nullptr) {
-      float thumbSize = 20.0F * m_scale;
-      m_imageThumb->setPosition(rowW - thumbSize - Style::spaceXs * m_scale - 100.0F, (rowH - thumbSize) * 0.5F);
-      m_imageThumb->setSize(thumbSize, thumbSize);
+    // Layout expand link click area: bottom right.
+    if (m_expandArea != nullptr && m_expandLink->visible()) {
+      m_expandArea->setPosition(rowW - 80.0F, rowH - 24.0F);
+      m_expandArea->setSize(80.0F * m_scale, 24.0F * m_scale);
+    } else if (m_expandArea != nullptr) {
+      m_expandArea->setPosition(0.0F, 0.0F);
+      m_expandArea->setSize(0.0F, 0.0F);
     }
 
     // Layout action buttons on the right edge, vertically centered.
-    float btnSize = std::min(Style::controlHeightSm * m_scale, rowH - 4.0F);
+    float btnSize = 20.0F * m_scale;
     float btnX = rowW - 100.0F;
     if (m_trashBtn != nullptr) {
       m_trashBtn->setPosition(btnX, (rowH - btnSize) * 0.5F);
       m_trashBtn->setSize(btnSize, btnSize);
-      btnX -= btnSize + Style::spaceXs * m_scale;
+      btnX -= btnSize + 4.0F * m_scale;
     }
     if (m_copyBtn != nullptr) {
       m_copyBtn->setPosition(btnX, (rowH - btnSize) * 0.5F);
@@ -4588,7 +4594,7 @@ private:
     // Text click area covers text region only (stops before buttons).
     if (m_textArea != nullptr) {
       m_textArea->setPosition(14.0F, 0.0F);
-      m_textArea->setSize(std::max(50.0F, rowW - 280.0F), rowH);
+      m_textArea->setSize(std::max(50.0F, rowW - 220.0F), rowH);
       m_textArea->setHitTestVisible(false);
     }
 
@@ -4601,8 +4607,8 @@ private:
   bool m_expanded = false;
   Box* m_card = nullptr;
   Label* m_title = nullptr;
-  Label* m_expandIndicator = nullptr;
-  Box* m_imageThumb = nullptr;
+  Label* m_expandLink = nullptr;
+  InputArea* m_expandArea = nullptr;
   Button* m_copyBtn = nullptr;
   Button* m_trashBtn = nullptr;
   Box* m_toggleTrack = nullptr;
@@ -4619,14 +4625,18 @@ public:
       const std::vector<bool>* pinned,
       std::function<void(std::size_t)> onCopy,
       std::function<void(std::size_t)> onTrash,
-      std::function<void(std::size_t)> onToggle
+      std::function<void(std::size_t)> onToggle,
+      std::function<void(std::size_t)> onExpand,
+      const std::set<std::size_t>* expanded
   )
       : m_scale(scale),
         m_entries(entries),
         m_pinned(pinned),
+        m_expanded(expanded),
         m_onCopy(std::move(onCopy)),
         m_onTrash(std::move(onTrash)),
-        m_onToggle(std::move(onToggle)) {}
+        m_onToggle(std::move(onToggle)),
+        m_onExpand(std::move(onExpand)) {}
 
   void setRenderer(Renderer* renderer) { m_renderer = renderer; }
 
@@ -4643,12 +4653,27 @@ public:
     auto* row = static_cast<NoteRow*>(&tile);
     const auto& [text, timestamp] = (*m_entries)[index];
     const bool pinned = index < m_pinned->size() && (*m_pinned)[index];
-    row->bind(*m_renderer, text, timestamp, pinned, kNotesCardWidth, kNotesRowHeight, index);
+
+    // Determine if text is truncated (would exceed available width) and not already expanded.
+    bool truncated = false;
+    bool alreadyExpanded = m_expanded != nullptr && m_expanded->contains(index);
+    if (!alreadyExpanded && m_renderer != nullptr) {
+      m_titleTmp.setText(text);
+      m_titleTmp.setFontSize(kNotesTitleFontSize * m_scale);
+      m_titleTmp.setFontWeight(FontWeight::Normal);
+      m_titleTmp.measure(*m_renderer);
+      const float textW = m_titleTmp.width();
+      const float availW = kNotesCardWidth - 220.0F;
+      truncated = textW > availW;
+    }
+
+    row->bind(*m_renderer, text, timestamp, pinned, kNotesCardWidth, kNotesRowHeight, index, truncated);
 
     // Wire up callbacks capturing this row's entry index.
     row->setOnCopy([this, index]() { if (m_onCopy) m_onCopy(index); });
     row->setOnTrash([this, index]() { if (m_onTrash) m_onTrash(index); });
     row->setOnToggle([this, index]() { if (m_onToggle) m_onToggle(index); });
+    row->setOnExpand([this, index]() { if (m_onExpand) m_onExpand(index); });
   }
 
   void setTileVisible(Node& tile, bool visible) override {
@@ -4663,10 +4688,13 @@ private:
   float m_scale = 1.0F;
   const std::vector<std::pair<std::string, std::string>>* m_entries = nullptr;
   const std::vector<bool>* m_pinned = nullptr;
+  const std::set<std::size_t>* m_expanded = nullptr;
   Renderer* m_renderer = nullptr;
+  Label m_titleTmp; // Temporary label for measuring text width to detect truncation.
   std::function<void(std::size_t)> m_onCopy;
   std::function<void(std::size_t)> m_onTrash;
   std::function<void(std::size_t)> m_onToggle;
+  std::function<void(std::size_t)> m_onExpand;
 };
 
 } // namespace
@@ -5925,7 +5953,6 @@ void Bar::updateNotchContent(BarInstance& instance) {
       }
       d.calReminderRows.clear();
       d.calReminderTextLabels.clear();
-      d.calReminderExpandIndicators.clear();
       d.calReminderExpanded.clear();
 
       d.calReminderList->content()->setGap(4.0F);
@@ -5952,12 +5979,6 @@ void Bar::updateNotchContent(BarInstance& instance) {
         auto* textLblPtr = static_cast<Label*>(colPtr->addChild(std::move(textLbl)));
         d.calReminderTextLabels.push_back(textLblPtr);
 
-        // Expand/collapse indicator for truncated reminder text.
-        auto expandInd = ui::label({.text = expanded ? "▴" : "▾", .fontSize = 10.0F,
-                                    .color = ColorSpec{.fixed = kNotchTextMuted}});
-        auto* expandIndPtr = static_cast<Label*>(colPtr->addChild(std::move(expandInd)));
-        d.calReminderExpandIndicators.push_back(expandIndPtr);
-
         // Text click area: toggles expanded/collapsed preview.
         ui::InputAreaProps textAreaProps;
         textAreaProps.width = 400.0F;
@@ -5970,9 +5991,6 @@ void Bar::updateNotchContent(BarInstance& instance) {
             d.calReminderExpanded.insert(i);
           }
           d.calRemindersSnapshotHash = "0";
-          if (i < d.calReminderExpandIndicators.size()) {
-            d.calReminderExpandIndicators[i]->setText(d.calReminderExpanded.contains(i) ? "▴" : "▾");
-          }
         };
         auto textArea = ui::inputArea(textAreaProps);
         textArea->setPosition(0.0F, 0.0F);
@@ -8670,7 +8688,18 @@ void Bar::buildNotchTabNotes(BarInstance& instance) {
             }
           }
         }
-      }
+      },
+      // onExpand: expand note to full text when truncated.
+      [this, &d](std::size_t index) {
+        if (index < d.notesEntries.size()) {
+          d.notesExpanded.insert(index);
+          d.notesSnapshotHash = "0";
+          if (d.notesGrid != nullptr) {
+            d.notesGrid->notifyDataChanged();
+          }
+        }
+      },
+      &d.notesExpanded
   );
 
   // Notes list container (Flex) at y=44, height=160 (fills remaining space).

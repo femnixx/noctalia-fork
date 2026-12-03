@@ -244,6 +244,7 @@ struct NotchDashboard {
   Label* notesEmptyLabel = nullptr;         // "No notes yet..." empty-state label
   std::vector<std::pair<std::string, std::string>> notesEntries; // (text, timestamp) pairs
   std::vector<bool> notesPinned;            // parallel pinned flag per entry
+  std::set<std::size_t> notesExpanded;        // expanded note entry indices
   float notesScrollY = 0.0F;                // smooth pixel scroll offset for notes list
   std::string notesSnapshotHash;            // rebuild signature
 
@@ -262,7 +263,6 @@ struct NotchDashboard {
   ScrollView* calReminderList = nullptr;
   std::vector<Flex*> calReminderRows;
   std::vector<Label*> calReminderTextLabels;
-  std::vector<Label*> calReminderExpandIndicators;
   std::set<std::size_t> calReminderExpanded;
   std::vector<Node*> calDayCells;
   std::string calRemindersSnapshotHash;
