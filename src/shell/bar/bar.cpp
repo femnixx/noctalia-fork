@@ -8638,6 +8638,7 @@ void Bar::buildNotchTabNotes(BarInstance& instance) {
   auto notesListFlex = ui::column({
       .align = FlexAlign::Stretch,
       .gap = 0.0F,
+      .clipChildren = true,
       .width = 952.0F,
       .height = 160.0F,
   });
@@ -8663,6 +8664,8 @@ void Bar::buildNotchTabNotes(BarInstance& instance) {
           .scrollbarVisible = false,
           .scrollCardStyleScale = std::nullopt,
           .adapter = d.notesAdapter,
+          .width = 952.0F,
+          .height = 160.0F,
           .flexGrow = 1.0F,
       })
   ));
