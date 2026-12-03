@@ -4336,11 +4336,11 @@ std::string shellQuote(const std::string& s) {
 // Notes VirtualGridView tile (row) and adapter for smooth scrolling.
 // Mirrors the ClipboardListRow / ClipboardListAdapter pattern from clipboard_panel.cpp.
 // ---------------------------------------------------------------------------
-constexpr float kNotesRowHeight = 22.0F; // Slim compact row height
+constexpr float kNotesRowHeight = 20.0F; // Slim compact row height
 constexpr float kNotesCardWidth = 952.0F;
 constexpr float kNotesCardHeight = 26.0F;
 constexpr float kNotesIconSize = 16.0F;
-constexpr float kNotesTitleFontSize = Style::fontSizeCaption; // 13px, Normal
+constexpr float kNotesTitleFontSize = 11.0F; // Small normal font for notes
 constexpr float kNotesTimestampFontSize = Style::fontSizeCaption; // 13px
 constexpr std::size_t kNotesOverscanRows = 3;
 
@@ -4558,10 +4558,11 @@ private:
       m_toggleArea->setPosition(rowW - 42.0F, 1.0F);
     }
 
-    // Text click area covers text region.
+    // Text click area covers text region only (stops before buttons).
     if (m_textArea != nullptr) {
       m_textArea->setPosition(14.0F, 0.0F);
-      m_textArea->setSize(rowW - 220.0F, rowH);
+      m_textArea->setSize(std::max(50.0F, rowW - 280.0F), rowH);
+      m_textArea->setHitTestVisible(false);
     }
 
     InputArea::doLayout(renderer);
