@@ -404,6 +404,17 @@ namespace {
           })
       );
 
+      m_row->addChild(
+          ui::label({
+              .out = &m_expandIndicator,
+              .text = "▾",
+              .fontSize = 10.0F * scale,
+              .color = ColorSpec{.fixed = kNotchTextMuted},
+              .visible = false,
+              .configure = [](Label& label) { label.setHitTestVisible(false); },
+          })
+      );
+
       // Text click area: toggles expanded/collapsed preview.
       m_textArea = static_cast<InputArea*>(m_row->addChild(ui::inputArea({
           .participatesInLayout = false,
@@ -447,6 +458,10 @@ namespace {
       if (m_title != nullptr) {
         m_title->setMaxLines(expanded ? 0 : 1);
       }
+      if (m_expandIndicator != nullptr) {
+        m_expandIndicator->setVisible(true);
+        m_expandIndicator->setText(expanded ? "▴" : "▾");
+      }
     }
 
     bool isExpanded() const noexcept { return m_expanded; }
@@ -477,6 +492,10 @@ namespace {
       // Reset to collapsed state on rebind.
       m_expanded = false;
       m_title->setMaxLines(1);
+      if (m_expandIndicator != nullptr) {
+        m_expandIndicator->setVisible(true);
+        m_expandIndicator->setText("▾");
+      }
       m_meta->setText(formatTimeAgo(entry.capturedAt) + "  •  " + formatBytes(entry.byteSize));
 
       if (m_glyph != nullptr) {
@@ -727,6 +746,7 @@ namespace {
     std::function<void()> onPin;
     std::function<void()> onTrash;
     InputArea* m_textArea = nullptr;
+    Label* m_expandIndicator = nullptr;
   };
 
 } // namespace

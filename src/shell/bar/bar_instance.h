@@ -262,6 +262,7 @@ struct NotchDashboard {
   ScrollView* calReminderList = nullptr;
   std::vector<Flex*> calReminderRows;
   std::vector<Label*> calReminderTextLabels;
+  std::vector<Label*> calReminderExpandIndicators;
   std::set<std::size_t> calReminderExpanded;
   std::vector<Node*> calDayCells;
   std::string calRemindersSnapshotHash;

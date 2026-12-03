@@ -4450,6 +4450,16 @@ public:
         .participatesInLayout = false,
         .onClick = [this](const InputArea::PointerData&) { setExpanded(!m_expanded); },
     })));
+
+    // Expand/collapse indicator glyph (right end of text area).
+    m_expandIndicator = static_cast<Label*>(addChild(ui::label({
+        .out = &m_expandIndicator,
+        .text = "▾",
+        .fontSize = 10.0F * scale,
+        .fontWeight = FontWeight::Normal,
+        .color = ColorSpec{.fixed = kNotchTextMuted},
+        .configure = [](Label& label) { label.setHitTestVisible(false); },
+    })));
   }
 
   void setOnCopy(std::function<void()> cb) { onCopy = std::move(cb); }
@@ -4461,6 +4471,9 @@ public:
     m_expanded = expanded;
     if (m_title != nullptr) {
       m_title->setMaxLines(expanded ? 0 : 1);
+    }
+    if (m_expandIndicator != nullptr) {
+      m_expandIndicator->setText(expanded ? "▴" : "▾");
     }
   }
 
@@ -4489,10 +4502,13 @@ public:
     // Update text content.
     if (m_title != nullptr) {
       m_title->setText(text);
-      // Reset to collapsed state on rebind.
-      m_expanded = false;
-      m_title->setMaxLines(1);
-      m_title->setEllipsize(TextEllipsize::End);
+    // Reset to collapsed state on rebind.
+    m_expanded = false;
+    m_title->setMaxLines(1);
+    m_title->setEllipsize(TextEllipsize::End);
+    if (m_expandIndicator != nullptr) {
+      m_expandIndicator->setText("▾");
+    }
     }
 
     // Toggle track for pinned state.
@@ -4525,6 +4541,17 @@ private:
       float textY = (rowH - textH) * 0.5F;
       m_title->setPosition(14.0F, textY);
       m_title->setSize(std::max(100.0F, rowW - 220.0F), textH);
+    }
+
+    // Layout expand indicator: right end of text area.
+    if (m_expandIndicator != nullptr) {
+      m_expandIndicator->measure(renderer);
+      float indicatorW = m_expandIndicator->width();
+      float indicatorH = m_expandIndicator->height();
+      float indicatorX = std::min(rowW - 280.0F - indicatorW - 4.0F, rowW - 290.0F);
+      float indicatorY = (rowH - indicatorH) * 0.5F;
+      m_expandIndicator->setPosition(indicatorX, indicatorY);
+      m_expandIndicator->setSize(indicatorW, indicatorH);
     }
 
     // Layout image thumbnail: between text and buttons.
@@ -4574,6 +4601,7 @@ private:
   bool m_expanded = false;
   Box* m_card = nullptr;
   Label* m_title = nullptr;
+  Label* m_expandIndicator = nullptr;
   Box* m_imageThumb = nullptr;
   Button* m_copyBtn = nullptr;
   Button* m_trashBtn = nullptr;
@@ -5897,6 +5925,7 @@ void Bar::updateNotchContent(BarInstance& instance) {
       }
       d.calReminderRows.clear();
       d.calReminderTextLabels.clear();
+      d.calReminderExpandIndicators.clear();
       d.calReminderExpanded.clear();
 
       d.calReminderList->content()->setGap(4.0F);
@@ -5923,6 +5952,12 @@ void Bar::updateNotchContent(BarInstance& instance) {
         auto* textLblPtr = static_cast<Label*>(colPtr->addChild(std::move(textLbl)));
         d.calReminderTextLabels.push_back(textLblPtr);
 
+        // Expand/collapse indicator for truncated reminder text.
+        auto expandInd = ui::label({.text = expanded ? "▴" : "▾", .fontSize = 10.0F,
+                                    .color = ColorSpec{.fixed = kNotchTextMuted}});
+        auto* expandIndPtr = static_cast<Label*>(colPtr->addChild(std::move(expandInd)));
+        d.calReminderExpandIndicators.push_back(expandIndPtr);
+
         // Text click area: toggles expanded/collapsed preview.
         ui::InputAreaProps textAreaProps;
         textAreaProps.width = 400.0F;
@@ -5935,6 +5970,9 @@ void Bar::updateNotchContent(BarInstance& instance) {
             d.calReminderExpanded.insert(i);
           }
           d.calRemindersSnapshotHash = "0";
+          if (i < d.calReminderExpandIndicators.size()) {
+            d.calReminderExpandIndicators[i]->setText(d.calReminderExpanded.contains(i) ? "▴" : "▾");
+          }
         };
         auto textArea = ui::inputArea(textAreaProps);
         textArea->setPosition(0.0F, 0.0F);
