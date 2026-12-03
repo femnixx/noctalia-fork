@@ -4371,7 +4371,7 @@ public:
         .fontSize = kNotesTitleFontSize * scale,
         .fontWeight = FontWeight::Normal,
         .color = ColorSpec{.fixed = kNotchText},
-        .maxWidth = 700.0F,
+        .maxWidth = 600.0F,
         .maxLines = 1,
         .ellipsize = TextEllipsize::End,
         .configure = [](Label& label) { label.setHitTestVisible(false); },
@@ -4391,12 +4391,12 @@ public:
     m_copyBtn = static_cast<Button*>(addChild(ui::button({
         .out = &m_copyBtn,
         .glyph = "copy",
-        .glyphSize = Style::baseGlyphSize * scale,
+        .glyphSize = std::min(14.0F, Style::baseGlyphSize * m_scale),
         .variant = ButtonVariant::Ghost,
-        .minWidth = Style::controlHeightSm * scale,
-        .minHeight = Style::controlHeightSm * scale,
-        .padding = Style::spaceXs * scale,
-        .radius = Style::scaledRadiusSm(scale),
+        .minWidth = Style::controlHeightSm * m_scale,
+        .minHeight = Style::controlHeightSm * m_scale,
+        .padding = Style::spaceXs * m_scale,
+        .radius = Style::scaledRadiusSm(m_scale),
         .onClick = [this]() { if (onCopy) onCopy(); },
     })));
 
@@ -4404,12 +4404,12 @@ public:
     m_trashBtn = static_cast<Button*>(addChild(ui::button({
         .out = &m_trashBtn,
         .glyph = "trash",
-        .glyphSize = Style::baseGlyphSize * scale,
+        .glyphSize = std::min(14.0F, Style::baseGlyphSize * m_scale),
         .variant = ButtonVariant::Ghost,
-        .minWidth = Style::controlHeightSm * scale,
-        .minHeight = Style::controlHeightSm * scale,
-        .padding = Style::spaceXs * scale,
-        .radius = Style::scaledRadiusSm(scale),
+        .minWidth = Style::controlHeightSm * m_scale,
+        .minHeight = Style::controlHeightSm * m_scale,
+        .padding = Style::spaceXs * m_scale,
+        .radius = Style::scaledRadiusSm(m_scale),
         .onClick = [this]() { if (onTrash) onTrash(); },
     })));
 
@@ -4535,7 +4535,7 @@ private:
     }
 
     // Layout action buttons on the right edge, vertically centered.
-    float btnSize = Style::controlHeightSm * m_scale;
+    float btnSize = std::min(Style::controlHeightSm * m_scale, rowH - 4.0F);
     float btnX = rowW - 100.0F;
     if (m_trashBtn != nullptr) {
       m_trashBtn->setPosition(btnX, (rowH - btnSize) * 0.5F);
