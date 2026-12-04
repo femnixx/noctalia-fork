@@ -4336,12 +4336,12 @@ std::string shellQuote(const std::string& s) {
 // Notes VirtualGridView tile (row) and adapter for smooth scrolling.
 // Mirrors the ClipboardListRow / ClipboardListAdapter pattern from clipboard_panel.cpp.
 // ---------------------------------------------------------------------------
-constexpr float kNotesRowHeight = 20.0F; // Slim compact row height
+constexpr float kNotesRowHeight = 34.0F; // Compact row height (single line inside pill)
 constexpr float kNotesCardWidth = 952.0F;
-constexpr float kNotesCardHeight = 26.0F;
-constexpr float kNotesIconSize = 16.0F;
-constexpr float kNotesTitleFontSize = 10.0F; // Small normal font for notes
-constexpr float kNotesTimestampFontSize = Style::fontSizeCaption; // 13px
+constexpr float kNotesCardHeight = 34.0F;
+constexpr float kNotesIconSize = 12.0F; // Lead note glyph size (smaller)
+constexpr float kNotesTitleFontSize = 11.0F; // Note title font size (slightly smaller than input bar)
+constexpr float kNotesMetaFontSize = 9.0F; // Timestamp meta font size (inline, muted, smaller)
 constexpr std::size_t kNotesOverscanRows = 3;
 
 class NoteRow final : public InputArea {
@@ -4361,16 +4361,17 @@ public:
             .fill = ColorSpec{.fixed = kNotchCard},
             .border = ColorSpec{.fixed = kNotchHairline},
             .borderWidth = 1.0F,
-            .radius = 10.0F * scale,
+            .radius = 9.0F * scale,
         })
     );
 
     // Note text: single line, left aligned with padding, vertically centered.
+    // Match the reminder text style used in the same notch dashboard.
     m_title = static_cast<Label*>(addChild(ui::label({
         .out = &m_title,
         .text = "",
-        .fontSize = kNotesTitleFontSize * scale,
-        .fontWeight = FontWeight::Normal,
+        .fontSize = kNotesTitleFontSize,
+        .fontWeight = FontWeight::Medium,
         .color = ColorSpec{.fixed = kNotchText},
         .maxWidth = 600.0F,
         .maxLines = 1,
@@ -4378,40 +4379,62 @@ public:
         .configure = [](Label& label) { label.setHitTestVisible(false); },
     })));
 
+    // Timestamp meta shown inline with the title inside the pill.
+    m_metaLabel = static_cast<Label*>(addChild(ui::label({
+        .out = &m_metaLabel,
+        .text = "",
+        .fontSize = kNotesMetaFontSize,
+        .fontWeight = FontWeight::Normal,
+        .color = ColorSpec{.fixed = kNotchTextMuted},
+        .maxWidth = 600.0F,
+        .maxLines = 1,
+        .ellipsize = TextEllipsize::End,
+        .configure = [](Label& label) { label.setHitTestVisible(false); },
+    })));
+
+    // Lead note glyph (left of the text column), mirroring the clipboard row lead.
+    m_leadGlyph = static_cast<Glyph*>(addChild(ui::glyph({
+        .out = &m_leadGlyph,
+        .glyph = "file-text",
+        .glyphSize = kNotesIconSize,
+        .color = ColorSpec{.fixed = kNotchTextMuted},
+        .configure = [](Glyph& glyph) { glyph.setHitTestVisible(false); },
+    })));
+
     // "Expand >" link: shown only when text is truncated (ellipsis active).
     m_expandLink = static_cast<Label*>(addChild(ui::label({
         .out = &m_expandLink,
         .text = "Expand >",
-        .fontSize = kNotesTitleFontSize * scale,
+        .fontSize = 9.0F,
         .fontWeight = FontWeight::Normal,
         .color = ColorSpec{.fixed = kNotchAccent},
         .visible = false,
         .configure = [](Label& label) { label.setHitTestVisible(false); },
     })));
 
-    // Copy button (right side).
+    // Copy button (right side) — follows clipboard panel's compact icon button pattern.
     m_copyBtn = static_cast<Button*>(addChild(ui::button({
         .out = &m_copyBtn,
         .glyph = "copy",
-        .glyphSize = 12.0F * m_scale,
+        .glyphSize = 12.0F,
         .variant = ButtonVariant::Ghost,
-        .padding = 0.0F,
-        .radius = Style::scaledRadiusSm(m_scale),
-        .width = 20.0F * m_scale,
-        .height = 20.0F * m_scale,
+        .minWidth = Style::controlHeightSm,
+        .minHeight = Style::controlHeightSm,
+        .padding = Style::spaceXs,
+        .radius = Style::scaledRadiusMd(m_scale),
         .onClick = [this]() { if (onCopy) onCopy(); },
     })));
 
-    // Trash button (right side).
+    // Trash button (right side) — destructive action, matching the clipboard panel.
     m_trashBtn = static_cast<Button*>(addChild(ui::button({
         .out = &m_trashBtn,
         .glyph = "trash",
-        .glyphSize = 12.0F * m_scale,
+        .glyphSize = 12.0F,
         .variant = ButtonVariant::Ghost,
-        .padding = 0.0F,
-        .radius = Style::scaledRadiusSm(m_scale),
-        .width = 20.0F * m_scale,
-        .height = 20.0F * m_scale,
+        .minWidth = Style::controlHeightSm,
+        .minHeight = Style::controlHeightSm,
+        .padding = Style::spaceXs,
+        .radius = Style::scaledRadiusMd(m_scale),
         .onClick = [this]() { if (onTrash) onTrash(); },
     })));
 
@@ -4422,9 +4445,9 @@ public:
             .fill = ColorSpec{.fixed = kNotchHairline},
             .border = ColorSpec{.fixed = kNotchHairline},
             .borderWidth = 1.0F,
-            .radius = 10.0F,
-            .width = 34.0F,
-            .height = 20.0F,
+            .radius = 7.0F,
+            .width = 26.0F,
+            .height = 14.0F,
         })
     );
 
@@ -4433,9 +4456,9 @@ public:
         ui::box({
             .out = &m_toggleThumb,
             .fill = ColorSpec{.fixed = kNotchText},
-            .radius = 7.0F,
-            .width = 14.0F,
-            .height = 14.0F,
+            .radius = 5.0F,
+            .width = 10.0F,
+            .height = 10.0F,
         })
     );
 
@@ -4465,6 +4488,11 @@ public:
   void setOnToggle(std::function<void()> cb) { onToggle = std::move(cb); }
   void setOnExpand(std::function<void()> cb) { onExpand = std::move(cb); }
 
+  void setSelected(bool selected) { m_selected = selected; }
+  void setHovered(bool hovered) { m_hovered = hovered; }
+  bool isSelected() const noexcept { return m_selected; }
+  bool isHovered() const noexcept { return m_hovered; }
+
   void setExpanded(bool expanded) {
     if (m_expanded == expanded) return;
     m_expanded = expanded;
@@ -4485,7 +4513,7 @@ public:
   void bind(
       Renderer& renderer,
       const std::string& text,
-      const std::string& /*timestamp*/,
+      const std::string& timestamp,
       bool pinned,
       float width,
       float height,
@@ -4498,9 +4526,19 @@ public:
     setEnabled(true);
     setSize(width, height);
 
-    // Update card border for pinned state.
+    // Update card background/border for selected/hovered/pinned state (mirrors clipboard row).
+    const bool active = m_selected || m_hovered;
     if (m_card != nullptr) {
+      m_card->setFill(active ? ColorSpec{.fixed = kNotchPill} : ColorSpec{.fixed = kNotchCard});
       m_card->setBorder(pinned ? kNotchAccent : kNotchHairline, pinned ? 2.0F : 1.0F);
+    }
+
+    // Lead note glyph (left of the text column).
+    if (m_leadGlyph != nullptr) {
+      m_leadGlyph->setVisible(true);
+      m_leadGlyph->setParticipatesInLayout(true);
+      m_leadGlyph->setColor(
+          ColorSpec{.fixed = pinned ? kNotchAccent : (active ? kNotchText : kNotchTextMuted)});
     }
 
     // Update text content.
@@ -4510,19 +4548,35 @@ public:
       m_expanded = false;
       m_title->setMaxLines(1);
       m_title->setEllipsize(TextEllipsize::End);
+      m_title->setColor(ColorSpec{.fixed = kNotchText});
+    }
+
+    // Timestamp meta shown inline with the title inside the pill.
+    if (m_metaLabel != nullptr) {
+      m_metaLabel->setText(timestamp);
+      m_metaLabel->setVisible(true);
+      m_metaLabel->setParticipatesInLayout(true);
+      m_metaLabel->setColor(ColorSpec{.fixed = kNotchTextMuted});
     }
 
     // Show/hide expand link based on truncation.
     setTruncated(truncated);
 
+    // Themed button glyph colors: active -> primary text, inactive -> muted.
+    if (m_copyBtn != nullptr && m_copyBtn->glyph() != nullptr) {
+      m_copyBtn->glyph()->setColor(ColorSpec{.fixed = active ? kNotchText : kNotchTextMuted});
+    }
+    if (m_trashBtn != nullptr && m_trashBtn->glyph() != nullptr) {
+      m_trashBtn->glyph()->setColor(ColorSpec{.fixed = active ? kNotchText : kNotchTextMuted});
+    }
+    // Toggle thumb accent when pinned.
+    if (m_toggleThumb != nullptr) {
+      m_toggleThumb->setFill(ColorSpec{.fixed = pinned ? kNotchAccent : kNotchText});
+    }
+
     // Toggle track for pinned state.
     if (m_toggleTrack != nullptr) {
       m_toggleTrack->setFill(pinned ? ColorSpec{.fixed = rgbHex(0x5B9BFF)} : ColorSpec{.fixed = kNotchHairline});
-    }
-
-    // Toggle thumb position for pinned state.
-    if (m_toggleThumb != nullptr) {
-      m_toggleThumb->setPosition(m_pinned ? width - 30.0F : width - 46.0F, 1.0F);
     }
 
     // Layout internal elements.
@@ -4538,64 +4592,110 @@ private:
       m_card->setSize(rowW, rowH);
     }
 
-    // Layout text: left-aligned, vertically centered in the row.
+    const bool showExpand = m_expandLink != nullptr && m_expandLink->visible();
+    const bool expanded = m_expanded;
+
+    // Lead note glyph on the left edge, vertically centered.
+    const float iconPx = kNotesIconSize; // fixed 12px
+    const float leadX = 14.0F;
+    if (m_leadGlyph != nullptr) {
+      m_leadGlyph->setSize(iconPx, iconPx);
+      m_leadGlyph->setPosition(leadX, (rowH - iconPx) * 0.5F);
+    }
+
+    // Action buttons on the right edge, laid out right-to-left: trash, copy, toggle.
+    // 24x24px buttons with 4px top/bottom margin inside the 30px pill.
+    const float btnPx = 24.0F;
+    const float btnGap = 8.0F;
+    const float rightEdge = rowW - Style::spaceSm * m_scale;
+    const float trashX = rightEdge - btnPx;
+    const float copyX = trashX - btnGap - btnPx;
+    const float toggleRight = copyX - btnGap;
+    const float toggleLeft = toggleRight - 26.0F;
+    const float textZoneRight = toggleLeft - Style::spaceSm * m_scale;
+
+    const float centerY = rowH * 0.5F;
+    if (m_trashBtn != nullptr) {
+      m_trashBtn->setSize(btnPx, btnPx);
+      m_trashBtn->setPosition(trashX, centerY - btnPx * 0.5F);
+      m_trashBtn->updateInputArea();
+      m_trashHit = {trashX, centerY - btnPx * 0.5F, btnPx, btnPx};
+    }
+    if (m_copyBtn != nullptr) {
+      m_copyBtn->setSize(btnPx, btnPx);
+      m_copyBtn->setPosition(copyX, centerY - btnPx * 0.5F);
+      m_copyBtn->updateInputArea();
+      m_copyHit = {copyX, centerY - btnPx * 0.5F, btnPx, btnPx};
+    }
+
+    const float toggleY = centerY - 7.0F;
+    const float thumbY = centerY - 5.0F;
+    if (m_toggleTrack != nullptr) {
+      m_toggleTrack->setSize(26.0F, 14.0F);
+      m_toggleTrack->setPosition(toggleLeft, toggleY);
+    }
+    if (m_toggleThumb != nullptr) {
+      m_toggleThumb->setSize(10.0F, 10.0F);
+      m_toggleThumb->setPosition(m_pinned ? toggleLeft + 16.0F : toggleLeft + 2.0F, thumbY);
+    }
+    if (m_toggleArea != nullptr) {
+      m_toggleArea->setPosition(toggleLeft, toggleY);
+      m_toggleArea->setSize(26.0F, 14.0F);
+      m_toggleHit = {toggleLeft, toggleY, 26.0F, 14.0F};
+    }
+
+    // Text column: note on top, date on bottom, stacked vertically inside the pill.
+    const float textX0 = leadX + iconPx + 8.0F;
+    const float maxTextW = std::max(0.0F, textZoneRight - textX0 - 14.0F);
+
+    // Note title: top half of pill.
+    float textH = 0.0F;
     if (m_title != nullptr) {
+      m_title->setMaxWidth(maxTextW);
+      m_title->setMaxLines(1);
+      m_title->setEllipsize(TextEllipsize::End);
       m_title->measure(renderer);
-      float textH = m_title->height();
-      float textY = (rowH - textH) * 0.5F;
-      m_title->setPosition(14.0F, textY);
-      m_title->setSize(std::max(100.0F, rowW - 220.0F), textH);
+      textH = m_title->height();
+      const float titleY = Style::spaceXs;
+      m_title->setPosition(textX0, titleY);
     }
 
-    // Layout expand link: at bottom right of text area.
-    if (m_expandLink != nullptr && m_expandLink->visible()) {
+    // Date meta: bottom half of pill.
+    if (m_metaLabel != nullptr) {
+      m_metaLabel->setMaxWidth(maxTextW);
+      m_metaLabel->measure(renderer);
+      const float metaH = m_metaLabel->height();
+      const float metaY = rowH - metaH - Style::spaceXs;
+      m_metaLabel->setPosition(textX0, metaY);
+    }
+
+    // Expand link below the title when text is truncated and not expanded.
+    float expandX = 0.0F, expandY = 0.0F, expandW = 0.0F, expandH = 0.0F;
+    if (showExpand) {
+      m_expandLink->setMaxWidth(maxTextW);
       m_expandLink->measure(renderer);
-      float linkW = m_expandLink->width();
-      float linkH = m_expandLink->height();
-      float linkX = rowW - linkW - 14.0F;
-      float linkY = rowH - linkH - 2.0F;
-      m_expandLink->setPosition(linkX, linkY);
-      m_expandLink->setSize(linkW, linkH);
+      expandW = m_expandLink->width();
+      expandH = m_expandLink->height();
+      expandX = textX0;
+      expandY = Style::spaceXs + textH + 3.0F;
+      m_expandLink->setPosition(expandX, expandY);
+      m_expandLink->setSize(expandW, expandH);
     }
 
-    // Layout expand link click area: bottom right.
-    if (m_expandArea != nullptr && m_expandLink->visible()) {
-      m_expandArea->setPosition(rowW - 80.0F, rowH - 24.0F);
-      m_expandArea->setSize(80.0F * m_scale, 24.0F * m_scale);
+    // Expand link click area matches the expand link rect.
+    if (m_expandArea != nullptr && showExpand) {
+      m_expandArea->setPosition(expandX, expandY);
+      m_expandArea->setSize(expandW, expandH);
     } else if (m_expandArea != nullptr) {
       m_expandArea->setPosition(0.0F, 0.0F);
       m_expandArea->setSize(0.0F, 0.0F);
     }
 
-    // Layout action buttons on the right edge, vertically centered.
-    float btnSize = 20.0F * m_scale;
-    float btnX = rowW - 100.0F;
-    if (m_trashBtn != nullptr) {
-      m_trashBtn->setPosition(btnX, (rowH - btnSize) * 0.5F);
-      m_trashBtn->setSize(btnSize, btnSize);
-      btnX -= btnSize + 4.0F * m_scale;
-    }
-    if (m_copyBtn != nullptr) {
-      m_copyBtn->setPosition(btnX, (rowH - btnSize) * 0.5F);
-      m_copyBtn->setSize(btnSize, btnSize);
-    }
-
-    // Toggle track and thumb on far right.
-    if (m_toggleTrack != nullptr) {
-      m_toggleTrack->setPosition(rowW - 42.0F, 1.0F);
-    }
-    if (m_toggleThumb != nullptr) {
-      m_toggleThumb->setPosition(m_pinned ? rowW - 30.0F : rowW - 46.0F, 1.0F);
-    }
-    if (m_toggleArea != nullptr) {
-      m_toggleArea->setPosition(rowW - 42.0F, 1.0F);
-    }
-
-    // Text click area covers text region only (stops before buttons).
+    // Text click area covers the text region only (stops before buttons).
     if (m_textArea != nullptr) {
-      m_textArea->setPosition(14.0F, 0.0F);
-      m_textArea->setSize(std::max(50.0F, rowW - 220.0F), rowH);
-      m_textArea->setHitTestVisible(false);
+      m_textArea->setPosition(textX0, 0.0F);
+      m_textArea->setSize(std::max(50.0F, maxTextW), rowH);
+      m_textArea->setHitTestVisible(true);
     }
 
     InputArea::doLayout(renderer);
@@ -4605,9 +4705,13 @@ private:
   std::size_t m_entryIndex = static_cast<std::size_t>(-1);
   bool m_pinned = false;
   bool m_expanded = false;
+  bool m_selected = false;
+  bool m_hovered = false;
   Box* m_card = nullptr;
   Label* m_title = nullptr;
+  Label* m_metaLabel = nullptr;
   Label* m_expandLink = nullptr;
+  Glyph* m_leadGlyph = nullptr;
   InputArea* m_expandArea = nullptr;
   Button* m_copyBtn = nullptr;
   Button* m_trashBtn = nullptr;
@@ -4615,6 +4719,37 @@ private:
   Box* m_toggleThumb = nullptr;
   InputArea* m_toggleArea = nullptr;
   InputArea* m_textArea = nullptr;
+
+public:
+  // Cell-local button hit rects (set during doLayout) so the adapter can route
+  // pointer presses to the correct button despite VirtualGridView's input area
+  // intercepting cell-level presses.
+  struct ButtonHit {
+    float x = 0.0F, y = 0.0F, w = 0.0F, h = 0.0F;
+  };
+  ButtonHit m_copyHit{};
+  ButtonHit m_trashHit{};
+  ButtonHit m_toggleHit{};
+
+  // Returns which button (if any) contains the given cell-local point.
+  int buttonAt(float localX, float localY) const noexcept {
+    if (m_copyBtn != nullptr && m_copyBtn->visible() &&
+        localX >= m_copyHit.x && localX < m_copyHit.x + m_copyHit.w &&
+        localY >= m_copyHit.y && localY < m_copyHit.y + m_copyHit.h) {
+      return 0; // copy
+    }
+    if (m_trashBtn != nullptr && m_trashBtn->visible() &&
+        localX >= m_trashHit.x && localX < m_trashHit.x + m_trashHit.w &&
+        localY >= m_trashHit.y && localY < m_trashHit.y + m_trashHit.h) {
+      return 1; // trash
+    }
+    if (m_toggleArea != nullptr && m_toggleArea->visible() &&
+        localX >= m_toggleHit.x && localX < m_toggleHit.x + m_toggleHit.w &&
+        localY >= m_toggleHit.y && localY < m_toggleHit.y + m_toggleHit.h) {
+      return 2; // toggle
+    }
+    return -1;
+  }
 };
 
 class NotesListAdapter final : public VirtualGridAdapter {
@@ -4646,7 +4781,7 @@ public:
     return std::make_unique<NoteRow>(m_scale);
   }
 
-  void bindTile(Node& tile, std::size_t index, bool /*selected*/, bool /*hovered*/) override {
+  void bindTile(Node& tile, std::size_t index, bool selected, bool hovered) override {
     if (m_renderer == nullptr || m_entries == nullptr || m_pinned == nullptr || index >= m_entries->size()) {
       return;
     }
@@ -4654,15 +4789,20 @@ public:
     const auto& [text, timestamp] = (*m_entries)[index];
     const bool pinned = index < m_pinned->size() && (*m_pinned)[index];
 
+    // Track selection/hover state so the row can style itself (mirrors clipboard row).
+    row->setSelected(selected);
+    row->setHovered(hovered);
+
     // Determine if text is truncated (would exceed available width) and not already expanded.
     bool truncated = false;
     bool alreadyExpanded = m_expanded != nullptr && m_expanded->contains(index);
     if (!alreadyExpanded && m_renderer != nullptr) {
       m_titleTmp.setText(text);
-      m_titleTmp.setFontSize(kNotesTitleFontSize * m_scale);
-      m_titleTmp.setFontWeight(FontWeight::Normal);
+      m_titleTmp.setFontSize(kNotesTitleFontSize);
+      m_titleTmp.setFontWeight(FontWeight::Medium);
       m_titleTmp.measure(*m_renderer);
       const float textW = m_titleTmp.width();
+      // Reserve room for the lead glyph, the right-hand action buttons/toggle, and padding.
       const float availW = kNotesCardWidth - 220.0F;
       truncated = textW > availW;
     }
@@ -4674,6 +4814,35 @@ public:
     row->setOnTrash([this, index]() { if (m_onTrash) m_onTrash(index); });
     row->setOnToggle([this, index]() { if (m_onToggle) m_onToggle(index); });
     row->setOnExpand([this, index]() { if (m_onExpand) m_onExpand(index); });
+
+    // Track the tile so onPointerPress can route cell-local presses to buttons.
+    m_rowByIndex[index] = row;
+  }
+
+  // VirtualGridView's internal input area intercepts all cell-level pointer
+  // presses (via tooltip areas). Route button-zone presses directly to the
+  // note row's buttons so copy/trash/toggle work.
+  bool onPointerPress(std::size_t index, float cellLocalX, float cellLocalY, float /*cellWidth*/,
+                      float /*cellHeight*/) override {
+    auto it = m_rowByIndex.find(index);
+    if (it == m_rowByIndex.end()) {
+      return false;
+    }
+    auto* row = static_cast<NoteRow*>(it->second);
+    int btn = row->buttonAt(cellLocalX, cellLocalY);
+    if (btn == 0) {
+      if (m_onCopy) m_onCopy(index);
+      return true;
+    }
+    if (btn == 1) {
+      if (m_onTrash) m_onTrash(index);
+      return true;
+    }
+    if (btn == 2) {
+      if (m_onToggle) m_onToggle(index);
+      return true;
+    }
+    return false;
   }
 
   void setTileVisible(Node& tile, bool visible) override {
@@ -4691,6 +4860,9 @@ private:
   const std::set<std::size_t>* m_expanded = nullptr;
   Renderer* m_renderer = nullptr;
   Label m_titleTmp; // Temporary label for measuring text width to detect truncation.
+  // Maps logical index -> NoteRow tile so onPointerPress can route cell presses
+  // to the correct row's buttons (VirtualGridView's input area intercepts them).
+  std::map<std::size_t, Node*> m_rowByIndex;
   std::function<void(std::size_t)> m_onCopy;
   std::function<void(std::size_t)> m_onTrash;
   std::function<void(std::size_t)> m_onToggle;
@@ -5034,9 +5206,9 @@ void Bar::layoutNotchDashboard(BarInstance& instance, Renderer& renderer, float 
     d.notesQuickInput->setSize(924.0F, d.notesQuickInput->height());
     d.notesQuickInput->layout(renderer);
     if (d.notesListContainer != nullptr) {
-      d.notesListContainer->setPosition(16.0F, 44.0F);
-      d.notesListContainer->setSize(952.0F, 160.0F);
-      d.notesListContainer->layout(renderer);
+    d.notesListContainer->setPosition(28.0F, 44.0F);
+    d.notesListContainer->setSize(924.0F, 112.0F);
+    d.notesListContainer->layout(renderer);
     }
     if (d.notesGrid != nullptr) {
       d.notesGrid->layout(renderer);
@@ -5808,8 +5980,8 @@ void Bar::updateNotchContent(BarInstance& instance) {
   // Tab 5 — Notes: load notes.json, render via VirtualGridView for smooth scrolling.
   if (activeTab == 5 && d.notesQuickInput != nullptr && d.notesGrid != nullptr && d.notesAdapter != nullptr) {
     if (d.notesListContainer != nullptr) {
-      d.notesListContainer->setPosition(16.0F, 44.0F);
-      d.notesListContainer->setSize(952.0F, 160.0F);
+      d.notesListContainer->setPosition(28.0F, 44.0F);
+      d.notesListContainer->setSize(924.0F, 112.0F);
     }
     const std::filesystem::path notesJsonPath = m_shelfDir.parent_path() / "notes.json";
 
@@ -5956,8 +6128,9 @@ void Bar::updateNotchContent(BarInstance& instance) {
       d.calReminderExpanded.clear();
 
       d.calReminderList->content()->setGap(4.0F);
-      for (std::size_t i = 0; i < reminders.size(); ++i) {
-        const bool expanded = d.calReminderExpanded.contains(i);
+      for (int i = static_cast<int>(reminders.size()) - 1; i >= 0; --i) {
+        const std::size_t idx = static_cast<std::size_t>(i);
+        const bool expanded = d.calReminderExpanded.contains(idx);
         const float rowH = expanded ? 88.0F : 44.0F;
         // Row: [text + timestamp column] [trash button].
         auto row = ui::row({.align = FlexAlign::Center, .justify = FlexJustify::SpaceBetween,
@@ -5972,7 +6145,7 @@ void Bar::updateNotchContent(BarInstance& instance) {
                                .width = 440.0F});
         auto* colPtr = static_cast<Flex*>(rowPtr->addChild(std::move(col)));
 
-        auto textLbl = ui::label({.text = reminders[i].text, .fontSize = 12.0F,
+        auto textLbl = ui::label({.text = reminders[idx].text, .fontSize = 12.0F,
                                    .color = ColorSpec{.fixed = kNotchText},
                                    .maxWidth = 400.0F, .maxLines = expanded ? 0 : 1,
                                    .ellipsize = TextEllipsize::End});
@@ -5984,11 +6157,11 @@ void Bar::updateNotchContent(BarInstance& instance) {
         textAreaProps.width = 400.0F;
         textAreaProps.height = expanded ? 72.0F : 28.0F;
         textAreaProps.participatesInLayout = false;
-        textAreaProps.onClick = [this, &d, i](const InputArea::PointerData&) {
-          if (d.calReminderExpanded.contains(i)) {
-            d.calReminderExpanded.erase(i);
+        textAreaProps.onClick = [this, &d, idx](const InputArea::PointerData&) {
+          if (d.calReminderExpanded.contains(idx)) {
+            d.calReminderExpanded.erase(idx);
           } else {
-            d.calReminderExpanded.insert(i);
+            d.calReminderExpanded.insert(idx);
           }
           d.calRemindersSnapshotHash = "0";
         };
@@ -5996,7 +6169,7 @@ void Bar::updateNotchContent(BarInstance& instance) {
         textArea->setPosition(0.0F, 0.0F);
         colPtr->addChild(std::move(textArea));
 
-        std::string ts = formatCalReminderTimestamp(reminders[i].createdAt);
+        std::string ts = formatCalReminderTimestamp(reminders[idx].createdAt);
         if (!ts.empty()) {
           auto tsLbl = ui::label({.text = ts, .fontSize = 10.0F,
                                    .color = ColorSpec{.fixed = kNotchTextMuted},
@@ -6006,8 +6179,8 @@ void Bar::updateNotchContent(BarInstance& instance) {
         }
 
         auto trashBtn = this->makeHoverButton(instance, "trash", nullptr,
-                                              [this, &d, key, reminderText = reminders[i].text,
-                                               reminderTs = reminders[i].createdAt]() {
+                                              [this, &d, key, reminderText = reminders[idx].text,
+                                               reminderTs = reminders[idx].createdAt]() {
                                                 // Remove reminder from calendar_reminders.json.
                                                 std::filesystem::path trashRemindersPath =
                                                     m_shelfDir.parent_path() /
@@ -8414,18 +8587,18 @@ void Bar::buildNotchTabNotes(BarInstance& instance) {
 
   // ---- Top quick-note input bar (#141416 pill, radius 10) ----
   d.notesInputPill = static_cast<Node*>(t->addChild(ui::box({.fill = ColorSpec{.fixed = kNotchCard},
-                                                              .border = ColorSpec{.fixed = kNotchHairline},
-                                                              .borderWidth = 1.0F,
-                                                              .radius = 10.0F * scale,
-                                                              .width = 952.0F, .height = 34.0F})));
+                                                               .border = ColorSpec{.fixed = kNotchHairline},
+                                                               .borderWidth = 1.0F,
+                                                               .radius = 9.0F * scale,
+                                                               .width = 952.0F, .height = 30.0F})));
   d.notesInputPill->setPosition(16.0F, 4.0F);
 
   auto input = ui::input({.placeholder = "Jot something down and press Enter...",
-                          .fontSize = 13.0F,
-                          .controlHeight = 30.0F,
-                          .horizontalPadding = 14.0F,
+                          .fontSize = 12.0F,
+                          .controlHeight = 24.0F,
+                          .horizontalPadding = 12.0F,
                           .width = 924.0F});
-  input->setPosition(16.0F + 14.0F, 4.0F + 2.0F);
+  input->setPosition(16.0F + 12.0F, 4.0F + 2.0F);
   input->setSubmitOnEnter(true);
   input->setFrameVisible(false);
   input->setOnFocusGain([this, &d]() {
@@ -8702,17 +8875,17 @@ void Bar::buildNotchTabNotes(BarInstance& instance) {
       &d.notesExpanded
   );
 
-  // Notes list container (Flex) at y=44, height=160 (fills remaining space).
+  // Notes list container (Flex) at y=44, height=112 (~4 compact rows).
   auto notesListFlex = ui::column({
       .align = FlexAlign::Stretch,
       .gap = 0.0F,
       .clipChildren = true,
-      .width = 952.0F,
-      .height = 160.0F,
+      .width = 924.0F,
+      .height = 112.0F,
   });
   d.notesListContainer = notesListFlex.get();
-  d.notesListContainer->setPosition(16.0F, 44.0F);
-  d.notesListContainer->setSize(952.0F, 160.0F);
+  d.notesListContainer->setPosition(28.0F, 44.0F);
+  d.notesListContainer->setSize(924.0F, 112.0F);
   t->addChild(std::move(notesListFlex));
 
   // VirtualGridView inside the flex container.
@@ -8723,17 +8896,17 @@ void Bar::buildNotchTabNotes(BarInstance& instance) {
           .contentScale = scale,
           .columns = 1,
           .minCellWidth = std::nullopt,
-          .cellHeight = kNotesRowHeight * scale,
+          .cellHeight = kNotesRowHeight,
           .squareCells = false,
           .columnGap = 0.0F,
-          .rowGap = 2.0F * scale,
+          .rowGap = 5.0F * scale,
           .overscanRows = kNotesOverscanRows,
           .itemCursorShape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
           .scrollbarVisible = false,
           .scrollCardStyleScale = std::nullopt,
           .adapter = d.notesAdapter,
-          .width = 952.0F,
-          .height = 160.0F,
+          .width = 924.0F,
+          .height = 112.0F,
           .flexGrow = 1.0F,
       })
   ));
@@ -8742,7 +8915,7 @@ void Bar::buildNotchTabNotes(BarInstance& instance) {
   auto emptyLbl = ui::label({.text = "No notes yet. Jot something down above.",
                              .color = ColorSpec{.fixed = kNotchTextMuted}});
   emptyLbl->setFontSize(Style::fontSizeCaption * scale);
-  emptyLbl->setPosition(952.0F * 0.5F - 110.0F, 117.0F);
+  emptyLbl->setPosition(952.0F * 0.5F - 110.0F, 100.0F);
   emptyLbl->setVisible(false);
   emptyLbl->setParticipatesInLayout(false);
   d.notesEmptyLabel = static_cast<Label*>(t->addChild(std::move(emptyLbl)));

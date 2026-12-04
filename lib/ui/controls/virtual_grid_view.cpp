@@ -739,7 +739,6 @@ void VirtualGridView::onPointerPress(float localX, float localY) {
     }
     return;
   }
-  setSelectedIndex(idx, false);
   if (m_adapter == nullptr) {
     return;
   }
@@ -760,6 +759,9 @@ void VirtualGridView::onPointerPress(float localX, float localY) {
     }
     return;
   }
+  // The adapter did not consume the press (e.g. a click on the cell body rather
+  // than an overlay button), so select the row and activate it.
+  setSelectedIndex(idx, false);
   m_adapter->onActivate(*idx);
 }
 
