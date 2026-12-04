@@ -6322,13 +6322,7 @@ void Bar::updateNotchContent(BarInstance& instance) {
       int visibleEnd = std::min(static_cast<int>(allStreams.size()), visibleStart + maxVisible);
 
       if (allStreams.empty()) {
-        auto emptyLbl = ui::label({.text = "No active audio applications",
-                                   .fontSize = 13.0F,
-                                   .color = ColorSpec{.fixed = rgbHex(0x8E8E93)}});
-        emptyLbl->measure(renderer);
-        emptyLbl->setPosition((kNotchContentW - emptyLbl->width()) * 0.5F,
-                              rowY0 + (maxVisible * static_cast<int>(rowStride) - emptyLbl->height()) * 0.5F);
-        d.soundStreamList->addChild(std::move(emptyLbl));
+        // d.soundEmptyLabel handles the empty state (positioned in build).
       } else {
         for (int i = visibleStart; i < visibleEnd; ++i) {
           const auto& e = allStreams[static_cast<std::size_t>(i)];
@@ -9414,8 +9408,11 @@ void Bar::buildNotchTabSound(BarInstance& instance) {
 
   // Empty-state label (hidden when streams exist).
   d.soundEmptyLabel = static_cast<Label*>(t->addChild(ui::label({.text = "No active audio applications",
-                                                                   .fontSize = 13.0F,
-                                                                   .color = ColorSpec{.fixed = rgbHex(0x8E8E93)}})));
+                                                                 .fontSize = 13.0F,
+                                                                 .color = ColorSpec{.fixed = rgbHex(0x8E8E93)}})));
+  d.soundEmptyLabel->measure(renderer);
+  d.soundEmptyLabel->setPosition(16.0F + (952.0F - d.soundEmptyLabel->width()) * 0.5F,
+                                 78.0F + (122.0F - d.soundEmptyLabel->height()) * 0.5F);
   d.soundEmptyLabel->setVisible(false);
 
   // ---- Clipped app list viewport (y = 78 .. 200) ----
