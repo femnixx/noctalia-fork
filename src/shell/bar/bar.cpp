@@ -4660,12 +4660,11 @@ private:
       m_title->setPosition(textX0, titleY);
     }
 
-    // Date meta: bottom half of pill.
+    // Date meta: below the title with padding between title and date.
     if (m_metaLabel != nullptr) {
       m_metaLabel->setMaxWidth(maxTextW);
       m_metaLabel->measure(renderer);
-      const float metaH = m_metaLabel->height();
-      const float metaY = rowH - metaH - Style::spaceXs;
+      const float metaY = Style::spaceXs + textH + Style::spaceXs;
       m_metaLabel->setPosition(textX0, metaY);
     }
 
