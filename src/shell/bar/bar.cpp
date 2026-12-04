@@ -8912,9 +8912,11 @@ void Bar::buildNotchTabNotes(BarInstance& instance) {
 
   // Empty state label (overlay on top of the list container).
   auto emptyLbl = ui::label({.text = "No notes yet. Jot something down above.",
-                             .color = ColorSpec{.fixed = kNotchTextMuted}});
+                             .color = ColorSpec{.fixed = kNotchTextMuted},
+                             .width = 924.0F,
+                             .textAlign = TextAlign::Center});
   emptyLbl->setFontSize(Style::fontSizeCaption * scale);
-  emptyLbl->setPosition(952.0F * 0.5F - 110.0F, 100.0F);
+  emptyLbl->setPosition(28.0F, 100.0F);
   emptyLbl->setVisible(false);
   emptyLbl->setParticipatesInLayout(false);
   d.notesEmptyLabel = static_cast<Label*>(t->addChild(std::move(emptyLbl)));
