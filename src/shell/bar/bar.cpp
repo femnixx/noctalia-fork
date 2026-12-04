@@ -4336,12 +4336,12 @@ std::string shellQuote(const std::string& s) {
 // Notes VirtualGridView tile (row) and adapter for smooth scrolling.
 // Mirrors the ClipboardListRow / ClipboardListAdapter pattern from clipboard_panel.cpp.
 // ---------------------------------------------------------------------------
-constexpr float kNotesRowHeight = 34.0F; // Compact row height (single line inside pill)
+constexpr float kNotesRowHeight = 36.0F; // Compact row height (single line inside pill)
 constexpr float kNotesCardWidth = 952.0F;
-constexpr float kNotesCardHeight = 34.0F;
+constexpr float kNotesCardHeight = 36.0F;
 constexpr float kNotesIconSize = 12.0F; // Lead note glyph size (smaller)
-constexpr float kNotesTitleFontSize = 11.0F; // Note title font size (slightly smaller than input bar)
-constexpr float kNotesMetaFontSize = 9.0F; // Timestamp meta font size (inline, muted, smaller)
+constexpr float kNotesTitleFontSize = 13.0F; // Note title font size (slightly smaller than input bar)
+constexpr float kNotesMetaFontSize = 10.0F; // Timestamp meta font size (inline, muted, smaller)
 constexpr std::size_t kNotesOverscanRows = 3;
 
 class NoteRow final : public InputArea {
@@ -4660,11 +4660,12 @@ private:
       m_title->setPosition(textX0, titleY);
     }
 
-    // Date meta: below the title with padding between title and date.
+    // Date meta: bottom half of pill.
     if (m_metaLabel != nullptr) {
       m_metaLabel->setMaxWidth(maxTextW);
       m_metaLabel->measure(renderer);
-      const float metaY = Style::spaceXs + textH + Style::spaceXs;
+      const float metaH = m_metaLabel->height();
+      const float metaY = rowH - metaH - Style::spaceXs;
       m_metaLabel->setPosition(textX0, metaY);
     }
 
@@ -5205,8 +5206,8 @@ void Bar::layoutNotchDashboard(BarInstance& instance, Renderer& renderer, float 
     d.notesQuickInput->setSize(924.0F, d.notesQuickInput->height());
     d.notesQuickInput->layout(renderer);
     if (d.notesListContainer != nullptr) {
-    d.notesListContainer->setPosition(28.0F, 44.0F);
-    d.notesListContainer->setSize(924.0F, 112.0F);
+    d.notesListContainer->setPosition(16.0F, 44.0F);
+    d.notesListContainer->setSize(952.0F, 120.0F);
     d.notesListContainer->layout(renderer);
     }
     if (d.notesGrid != nullptr) {
@@ -5979,8 +5980,8 @@ void Bar::updateNotchContent(BarInstance& instance) {
   // Tab 5 — Notes: load notes.json, render via VirtualGridView for smooth scrolling.
   if (activeTab == 5 && d.notesQuickInput != nullptr && d.notesGrid != nullptr && d.notesAdapter != nullptr) {
     if (d.notesListContainer != nullptr) {
-      d.notesListContainer->setPosition(28.0F, 44.0F);
-      d.notesListContainer->setSize(924.0F, 112.0F);
+      d.notesListContainer->setPosition(16.0F, 44.0F);
+      d.notesListContainer->setSize(952.0F, 120.0F);
     }
     const std::filesystem::path notesJsonPath = m_shelfDir.parent_path() / "notes.json";
 
@@ -8883,8 +8884,8 @@ void Bar::buildNotchTabNotes(BarInstance& instance) {
       .height = 112.0F,
   });
   d.notesListContainer = notesListFlex.get();
-  d.notesListContainer->setPosition(28.0F, 44.0F);
-  d.notesListContainer->setSize(924.0F, 112.0F);
+  d.notesListContainer->setPosition(16.0F, 44.0F);
+  d.notesListContainer->setSize(952.0F, 120.0F);
   t->addChild(std::move(notesListFlex));
 
   // VirtualGridView inside the flex container.
@@ -8904,8 +8905,8 @@ void Bar::buildNotchTabNotes(BarInstance& instance) {
           .scrollbarVisible = false,
           .scrollCardStyleScale = std::nullopt,
           .adapter = d.notesAdapter,
-          .width = 924.0F,
-          .height = 112.0F,
+          .width = 952.0F,
+          .height = 120.0F,
           .flexGrow = 1.0F,
       })
   ));
@@ -8913,10 +8914,10 @@ void Bar::buildNotchTabNotes(BarInstance& instance) {
   // Empty state label (overlay on top of the list container).
   auto emptyLbl = ui::label({.text = "No notes yet. Jot something down above.",
                              .color = ColorSpec{.fixed = kNotchTextMuted},
-                             .width = 924.0F,
+                             .width = 952.0F,
                              .textAlign = TextAlign::Center});
   emptyLbl->setFontSize(Style::fontSizeCaption * scale);
-  emptyLbl->setPosition(28.0F, 100.0F);
+  emptyLbl->setPosition(16.0F, 100.0F);
   emptyLbl->setVisible(false);
   emptyLbl->setParticipatesInLayout(false);
   d.notesEmptyLabel = static_cast<Label*>(t->addChild(std::move(emptyLbl)));
