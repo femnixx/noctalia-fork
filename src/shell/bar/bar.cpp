@@ -1870,6 +1870,18 @@ bool Bar::initialize(const BarServices& services) {
   m_nightLight = services.nightLight;
   m_themeService = services.theme;
   m_bluetooth = services.bluetooth;
+  if (m_bluetooth != nullptr) {
+    m_bluetooth->setStateCallback([this](const BluetoothState& /*state*/, BluetoothStateChangeOrigin /*origin*/) {
+      for (auto& inst : m_instances) {
+        inst->notchDashboard.needsBluetoothRefresh = true;
+      }
+    });
+    m_bluetooth->setDevicesCallback([this](const std::vector<BluetoothDeviceInfo>& /*devices*/) {
+      for (auto& inst : m_instances) {
+        inst->notchDashboard.needsBluetoothRefresh = true;
+      }
+    });
+  }
   m_brightness = services.brightness;
   m_lockKeys = services.lockKeys;
   m_clipboard = services.clipboard;
@@ -5269,8 +5281,8 @@ void Bar::layoutNotchDashboard(BarInstance& instance, Renderer& renderer, float 
       d.soundSinkChevronGlyph->setPosition(286.0F, 11.0F);
     }
   }
-  // Bluetooth tab: lay out click hit-boxes so Scan, Power toggle, and settings
-  // gear have non-zero hit bounds and are clickable.
+  // Bluetooth tab: lay out click hit-boxes so Power toggle and settings gear
+  // have non-zero hit bounds and are clickable.
   if (instance.notchActiveTab == 9) {
     if (d.btPowerToggleArea != nullptr) {
       d.btPowerToggleArea->setPosition(262.0F, 13.0F);
@@ -5280,11 +5292,13 @@ void Bar::layoutNotchDashboard(BarInstance& instance, Renderer& renderer, float 
     if (d.btSettingsBtn != nullptr) {
       d.btSettingsBtn->layout(renderer);
     }
-    if (d.btScanArea != nullptr) {
-      d.btScanArea->setPosition(860.0F, 12.0F);
-      d.btScanArea->setSize(92.0F, 28.0F);
-      d.btScanArea->layout(renderer);
-    }
+  }
+  // Scan button hit box: lives in the Sound tab (tab 8) but must be clickable
+  // regardless of which tab is active.
+  if (d.btScanArea != nullptr) {
+    d.btScanArea->setPosition(860.0F, 12.0F);
+    d.btScanArea->setSize(92.0F, 28.0F);
+    d.btScanArea->layout(renderer);
   }
   // Lay out calendar month navigation arrows so their click hit-boxes are non-zero.
   if (instance.notchActiveTab == 6) {
@@ -6435,9 +6449,12 @@ void Bar::updateNotchContent(BarInstance& instance) {
   }
 
   // Tab 9 — Bluetooth Devices (2-card layout): refresh and render device lists.
-  if (activeTab == 9 && m_bluetooth != nullptr) {
+  // Also refresh when Bluetooth state/devices changed (e.g. after clicking Scan
+  // on the Sound tab) so the UI reflects live discovery state.
+  if (m_bluetooth != nullptr && (activeTab == 9 || d.needsBluetoothRefresh)) {
     Renderer& renderer = instance.surface->renderTarget().renderer();
     m_bluetooth->refresh();
+    d.needsBluetoothRefresh = false;
     const auto& state = m_bluetooth->state();
 
     // Left card: custom power toggle visual state.

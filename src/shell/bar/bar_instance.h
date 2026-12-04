@@ -314,6 +314,7 @@ struct NotchDashboard {
   Box* btDeviceSlots[3] = {nullptr, nullptr, nullptr};  // 3 fixed row slots (y = 0, 46, 92)
   std::vector<Node*> btDeviceSlotContents[3];           // Content nodes per slot (for cleanup)
   float btDevicesScrollY = 0.0F;       // Unified list scroll offset
+  bool needsBluetoothRefresh = false;  // Set by Bluetooth state/devices callbacks to force a refresh
 
   // Tab 10 — System Performance
   Label* sysCpuPct = nullptr;
