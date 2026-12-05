@@ -4263,6 +4263,7 @@ void Bar::setNotchActiveTab(BarInstance& instance, std::size_t tab) {
     }
     if (d.tabLabels[i] != nullptr) {
       d.tabLabels[i]->setVisible(true);
+      d.tabLabels[i]->setColor(ColorSpec{.fixed = active ? kNotchText : kNotchTextMuted});
     }
   }
   // All tab containers (0..12): show only the active one.
@@ -4909,8 +4910,10 @@ void Bar::buildNotchDashboard(BarInstance& instance) {
     auto glyph = ui::glyph({.glyph = kTabGlyphs[i], .glyphSize = kNotchTabGlyphSize,
                             .color = ColorSpec{.fixed = kNotchTextMuted}});
     d.tabGlyphs[i] = static_cast<Glyph*>(tab->addChild(std::move(glyph)));
+    const bool tabActive = i == 0;
     auto label = ui::label({.text = kTabLabels[i], .fontSize = kNotchTabLabelSize,
-                            .fontWeight = FontWeight::Medium, .color = ColorSpec{.fixed = kNotchText},
+                            .fontWeight = FontWeight::Medium,
+                            .color = ColorSpec{.fixed = tabActive ? kNotchText : kNotchTextMuted},
                             .textAlign = TextAlign::Center, .visible = true});
     d.tabLabels[i] = static_cast<Label*>(tab->addChild(std::move(label)));
     auto tabClick = [this, inst = &instance, i] {
@@ -5113,43 +5116,27 @@ void Bar::layoutNotchDashboard(BarInstance& instance, Renderer& renderer, float 
     }
   }
 
-  // Header right: date/time | gap12 | battery% + battery-4 glyph | gap12 |
-  // capsule, centered as a group within the header row.
+  // Header right: date/time (145px) | gap12 | battery% (44px) + battery-4 glyph (green) | gap12 |
+  // capsule (190x38), laid out to end flush at the right edge (x=1020), kept 18px inside.
   const float capW = 190.0F;
   const float capH = 38.0F;
-  const float capY = kNotchHeaderY + (kNotchHeaderH - capH) * 0.5F;
+  const float capX = kNotchDashW - 18.0F - capW;     // 812, capsule right edge at 1002 (1020-18)
+  const float capY = kNotchHeaderY + (kNotchHeaderH - capH) * 0.5F;  // 22
+  const float clockX = capX - 12.0F - 20.0F - 44.0F - 12.0F - 145.0F;  // 739
+  const float batteryPctX = clockX + 145.0F + 12.0F;   // 896
+  const float batteryGlyphX = batteryPctX + 44.0F;     // 940
 
   if (d.headerClock != nullptr) {
     d.headerClock->measure(renderer);
+    d.headerClock->setPosition(clockX, 17.0F);
   }
   if (d.headerBatteryPct != nullptr) {
     d.headerBatteryPct->measure(renderer);
+    d.headerBatteryPct->setPosition(batteryPctX, 17.0F);
   }
   if (d.headerBatteryGlyph != nullptr) {
     d.headerBatteryGlyph->setGlyphSize(20.0F);
     d.headerBatteryGlyph->measure(renderer);
-  }
-
-  const float clockW = d.headerClock != nullptr ? d.headerClock->width() : 145.0F;
-  const float batteryPctW = d.headerBatteryPct != nullptr ? d.headerBatteryPct->width() : 44.0F;
-  const float batteryGlyphW = d.headerBatteryGlyph != nullptr ? d.headerBatteryGlyph->width() : 20.0F;
-
-  const float gap = 12.0F;
-  const float groupW = clockW + gap + batteryPctW + gap + batteryGlyphW + gap + capW;
-  const float groupStartX = (kNotchDashW - groupW) * 0.5F;
-
-  const float clockX = groupStartX;
-  const float batteryPctX = clockX + clockW + gap;
-  const float batteryGlyphX = batteryPctX + batteryPctW + gap;
-  const float capX = batteryGlyphX + batteryGlyphW + gap;
-
-  if (d.headerClock != nullptr) {
-    d.headerClock->setPosition(clockX, 17.0F);
-  }
-  if (d.headerBatteryPct != nullptr) {
-    d.headerBatteryPct->setPosition(batteryPctX, 17.0F);
-  }
-  if (d.headerBatteryGlyph != nullptr) {
     d.headerBatteryGlyph->setPosition(batteryGlyphX, 17.0F);
   }
   if (d.headerActionCapsule != nullptr) {
