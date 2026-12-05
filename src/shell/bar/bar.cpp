@@ -5097,11 +5097,11 @@ void Bar::layoutNotchDashboard(BarInstance& instance, Renderer& renderer, float 
     const float tabX = kNotchTabX0 + static_cast<float>(i) * kNotchTabStep;
     if (d.tabPills[i] != nullptr) {
       d.tabPills[i]->setPosition(tabX, kNotchHeaderY);
-      d.tabPills[i]->setSize(kNotchTabPill, kNotchTabPill);
+      d.tabPills[i]->setSize(kNotchTabPill, kNotchTabPill - 1.0F);
     }
     if (d.tabHoverPills[i] != nullptr) {
       d.tabHoverPills[i]->setPosition(tabX, kNotchHeaderY);
-      d.tabHoverPills[i]->setSize(kNotchTabPill, kNotchTabPill);
+      d.tabHoverPills[i]->setSize(kNotchTabPill, kNotchTabPill - 1.0F);
     }
     if (d.tabGlyphs[i] != nullptr) {
       d.tabGlyphs[i]->setGlyphSize(kNotchTabGlyphSize);
