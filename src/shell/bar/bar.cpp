@@ -4668,7 +4668,7 @@ private:
       m_title->setEllipsize(TextEllipsize::End);
       m_title->measure(renderer);
       textH = m_title->height();
-      const float titleY = Style::spaceXs;
+      const float titleY = Style::spaceXs - 0.5F;
       m_title->setPosition(textX0, titleY);
     }
 
