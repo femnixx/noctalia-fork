@@ -271,6 +271,11 @@ struct NotchDashboard {
   Input* searchInput = nullptr;
   Node* searchResultsList = nullptr;
   std::vector<Node*> searchAppCards;
+  std::vector<Node*> searchResultNodes;  // All dynamically created result nodes (cards, icons, labels, areas)
+  Label* searchEmptyLabel = nullptr;
+  bool searchEmptyShown = false;
+  struct SearchApp { std::string name; std::string exec; std::string path; };
+  std::vector<SearchApp> searchAllApps;
 
   // Tab 8 — Sound / Per-App Audio
   Flex* soundSinkPill = nullptr;          // output sink selector pill (box+label+chevron)

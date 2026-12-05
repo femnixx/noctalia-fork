@@ -9224,16 +9224,16 @@ void Bar::buildNotchTabSearch(BarInstance& instance) {
                           .controlHeight = 32.0F, .width = 900.0F});
   input->setPosition(56.0F, 4.0F + 2.0F);
   input->setFrameVisible(false);
+  input->setSubmitOnEnter(true);
   d.searchInput = static_cast<Input*>(t->addChild(std::move(input)));
 
-  // App results list (up to 3 cards).
+  // App results list container.
   d.searchResultsList = static_cast<Node*>(t->addChild(ui::node({.x = 16.0F, .y = 46.0F,
-                                                                  .width = kNotchContentW - 32.0F,
-                                                                  .height = kNotchContentH - 52.0F,
-                                                                  .clipChildren = true})));
+                                                                 .width = kNotchContentW - 32.0F,
+                                                                 .height = kNotchContentH - 52.0F,
+                                                                 .clipChildren = true})));
 
   // Scan /usr/share/applications for .desktop files.
-  std::vector<std::pair<std::string, std::string>> apps; // name, exec
   const std::string appDir = "/usr/share/applications";
   std::error_code ec;
   for (const auto& entry : std::filesystem::directory_iterator(appDir, ec)) {
@@ -9247,59 +9247,108 @@ void Bar::buildNotchTabSearch(BarInstance& instance) {
       if (ln.rfind("Name=", 0) == 0) name = ln.substr(5);
       else if (ln.rfind("Exec=", 0) == 0) {
         exec = ln.substr(5);
-        // Strip field codes %f, %u, etc.
         auto pct = exec.find('%');
         if (pct != std::string::npos) exec = exec.substr(0, pct);
       }
     }
     if (!name.empty() && !exec.empty()) {
-      apps.emplace_back(std::move(name), std::move(exec));
-      if (apps.size() >= 3) break;
+      d.searchAllApps.push_back(NotchDashboard::SearchApp{std::move(name), std::move(exec), std::move(path)});
     }
   }
 
   const float cardY0 = 46.0F;
   const float cardH = 44.0F;
   const float cardStep = 48.0F;
-  for (std::size_t i = 0; i < apps.size(); ++i) {
-    const auto& [name, exec] = apps[i];
-    auto card = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
-                         .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
-                         .radius = 8.0F, .width = 952.0F, .height = cardH});
-    card->setPosition(16.0F, cardY0 + static_cast<float>(i) * cardStep);
-    auto* cardPtr = static_cast<Box*>(t->addChild(std::move(card)));
-    d.searchAppCards.push_back(cardPtr);
+  const std::size_t kMaxResults = 8;
 
-    auto appIcon = ui::glyph({.glyph = "apps", .glyphSize = 20.0F,
-                              .color = ColorSpec{.fixed = kNotchText}});
-    appIcon->setPosition(32.0F, cardY0 + static_cast<float>(i) * cardStep + (cardH - 20.0F) * 0.5F);
-    t->addChild(std::move(appIcon));
+  auto clearResults = [&]() {
+    for (auto* node : d.searchResultNodes) {
+      t->removeChild(node);
+    }
+    d.searchResultNodes.clear();
+    d.searchAppCards.clear();
+    if (d.searchEmptyLabel != nullptr) {
+      t->removeChild(d.searchEmptyLabel);
+      d.searchEmptyLabel = nullptr;
+    }
+    d.searchEmptyShown = false;
+  };
 
-    auto appNameLbl = ui::label({.text = name, .fontSize = 14.0F,
-                                 .fontWeight = FontWeight::Bold, .color = ColorSpec{.fixed = kNotchText}});
-    appNameLbl->setPosition(64.0F, cardY0 + static_cast<float>(i) * cardStep + 6.0F);
-    t->addChild(std::move(appNameLbl));
+  auto rebuildResults = [&](const std::string& query) {
+    clearResults();
 
-    auto appExecLbl = ui::label({.text = exec, .fontSize = 11.0F,
-                                 .color = ColorSpec{.fixed = kNotchTextMuted}});
-    appExecLbl->setPosition(64.0F, cardY0 + static_cast<float>(i) * cardStep + 24.0F);
-    t->addChild(std::move(appExecLbl));
+    std::string qLower = query;
+    std::transform(qLower.begin(), qLower.end(), qLower.begin(), [](unsigned char c) { return std::tolower(c); });
 
-    auto area = ui::inputArea({.x = 16.0F, .y = cardY0 + static_cast<float>(i) * cardStep,
-                               .width = 952.0F, .height = cardH,
-                               .onClick = [this, exec = std::string(exec)](const InputArea::PointerData&) {
-                                 std::string cmd = exec + " &";
-                                 std::system(cmd.c_str());
-                               }});
-    t->addChild(std::move(area));
-  }
+    std::size_t shown = 0;
+    for (const auto& app : d.searchAllApps) {
+      if (shown >= kMaxResults) break;
+      std::string nameLower = app.name;
+      std::transform(nameLower.begin(), nameLower.end(), nameLower.begin(), [](unsigned char c) { return std::tolower(c); });
+      if (!query.empty() && nameLower.find(qLower) == std::string::npos) continue;
 
-  if (apps.empty()) {
-    auto emptyLbl = ui::label({.text = "No applications found.", .fontSize = 13.0F,
-                               .color = ColorSpec{.fixed = kNotchTextMuted}});
-    emptyLbl->setPosition(16.0F, 60.0F);
-    t->addChild(std::move(emptyLbl));
-  }
+      float y = cardY0 + static_cast<float>(shown) * cardStep;
+
+      auto card = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
+                           .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
+                           .radius = 8.0F, .width = 952.0F, .height = cardH});
+      card->setPosition(16.0F, y);
+      auto* cardPtr = static_cast<Box*>(t->addChild(std::move(card)));
+      d.searchAppCards.push_back(cardPtr);
+      d.searchResultNodes.push_back(cardPtr);
+
+      auto appIcon = ui::glyph({.glyph = "apps", .glyphSize = 20.0F,
+                                .color = ColorSpec{.fixed = kNotchText}});
+      appIcon->setPosition(32.0F, y + (cardH - 20.0F) * 0.5F);
+      auto* iconPtr = static_cast<Glyph*>(t->addChild(std::move(appIcon)));
+      d.searchResultNodes.push_back(iconPtr);
+
+      auto appNameLbl = ui::label({.text = app.name, .fontSize = 14.0F,
+                                   .fontWeight = FontWeight::Bold, .color = ColorSpec{.fixed = kNotchText}});
+      appNameLbl->setPosition(64.0F, y + 6.0F);
+      auto* namePtr = static_cast<Label*>(t->addChild(std::move(appNameLbl)));
+      d.searchResultNodes.push_back(namePtr);
+
+      auto appExecLbl = ui::label({.text = app.exec, .fontSize = 11.0F,
+                                   .color = ColorSpec{.fixed = kNotchTextMuted}});
+      appExecLbl->setPosition(64.0F, y + 24.0F);
+      auto* execPtr = static_cast<Label*>(t->addChild(std::move(appExecLbl)));
+      d.searchResultNodes.push_back(execPtr);
+
+      auto area = ui::inputArea({.x = 16.0F, .y = y,
+                                 .width = 952.0F, .height = cardH,
+                                 .onClick = [this, exec = app.exec](const InputArea::PointerData&) {
+                                   std::string cmd = exec + " &";
+                                   std::system(cmd.c_str());
+                                 }});
+      auto* areaPtr = static_cast<InputArea*>(t->addChild(std::move(area)));
+      d.searchResultNodes.push_back(areaPtr);
+
+      ++shown;
+    }
+
+    if (shown == 0 && !d.searchEmptyShown) {
+      d.searchEmptyLabel = static_cast<Label*>(t->addChild(ui::label({.text = "No applications found.",
+                                                                      .fontSize = 13.0F,
+                                                                      .color = ColorSpec{.fixed = kNotchTextMuted}})));
+      d.searchEmptyLabel->setPosition(16.0F, 60.0F);
+      d.searchResultNodes.push_back(d.searchEmptyLabel);
+      d.searchEmptyShown = true;
+    }
+  };
+
+  d.searchInput->setOnChange([this, &d, rebuildResults](const std::string& text) {
+    rebuildResults(text);
+  });
+  d.searchInput->setOnSubmit([this, &d](const std::string& /*text*/) {
+    if (!d.searchAllApps.empty()) {
+      std::string cmd = d.searchAllApps[0].exec + " &";
+      std::system(cmd.c_str());
+    }
+  });
+
+  // Show all apps initially.
+  rebuildResults("");
 }
 
 // ===========================================================================
