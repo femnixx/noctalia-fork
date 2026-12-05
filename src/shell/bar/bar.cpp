@@ -124,7 +124,7 @@ namespace {
   constexpr float kNotchTabPill = 44.0F;
   constexpr float kNotchTabPillRadius = 10.0F;
   constexpr float kNotchTabGlyphSize = 20.0F;
-  constexpr float kNotchTabLabelSize = 13.0F;
+  constexpr float kNotchTabLabelSize = 11.0F;
   constexpr float kNotchHeaderY = 14.0F;
   constexpr float kNotchHeaderH = 54.0F;
   constexpr float kNotchUtilY = 66.0F;
