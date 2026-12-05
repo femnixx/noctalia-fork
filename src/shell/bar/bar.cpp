@@ -4672,11 +4672,12 @@ private:
       m_title->setPosition(textX0, titleY);
     }
 
-    // Date meta: below the title with padding between title and date.
+    // Date meta: bottom-anchored inside the pill so it never overflows.
     if (m_metaLabel != nullptr) {
       m_metaLabel->setMaxWidth(maxTextW);
       m_metaLabel->measure(renderer);
-      const float metaY = Style::spaceXs + textH + Style::spaceSm;
+      const float metaH = m_metaLabel->height();
+      const float metaY = rowH - metaH - Style::spaceXs;
       m_metaLabel->setPosition(textX0, metaY);
     }
 
