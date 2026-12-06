@@ -4272,6 +4272,10 @@ void Bar::setNotchActiveTab(BarInstance& instance, std::size_t tab) {
       d.tabs[i]->setVisible(i == tab);
     }
   }
+  // Focus the search input when the search tab becomes active.
+  if (tab == 7 && d.searchInput != nullptr && d.searchInput->inputArea() != nullptr) {
+    instance.inputDispatcher.setFocus(d.searchInput->inputArea());
+  }
 }
 
 namespace {
