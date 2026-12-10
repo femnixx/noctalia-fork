@@ -1,5 +1,6 @@
 #include "shell/bar/widgets/media_widget.h"
 
+#include "core/deferred_call.h"
 #include "core/log.h"
 #include "dbus/mpris/mpris_art.h"
 #include "dbus/mpris/mpris_service.h"
@@ -7,6 +8,7 @@
 #include "net/http_client.h"
 #include "render/core/renderer.h"
 #include "render/scene/input_area.h"
+#include "shell/bar/bar.h"
 #include "ui/builders.h"
 #include "ui/controls/image.h"
 #include "ui/palette.h"
@@ -24,6 +26,37 @@ namespace {
 
   const Logger kLog{"media"};
 
+  constexpr float kMediaUnit = 36.0F;
+
+  std::string playPauseGlyph(const std::string& playbackStatus) {
+    return playbackStatus == "Playing" ? "media-pause" : "media-play";
+  }
+
+  const MprisPlayerInfo* pickRepresentative(const std::vector<MprisPlayerInfo>& players) {
+    const MprisPlayerInfo* paused = nullptr;
+    const MprisPlayerInfo* first = &players.front();
+    for (const auto& p : players) {
+      if (p.playbackStatus == "Playing") {
+        return &p;
+      }
+      if (paused == nullptr && p.playbackStatus == "Paused") {
+        paused = &p;
+      }
+    }
+    return paused != nullptr ? paused : first;
+  }
+
+  std::size_t groupsCountByIdentity(const std::vector<MprisPlayerInfo>& players) {
+    std::vector<std::string> identities;
+    identities.reserve(players.size());
+    for (const auto& p : players) {
+      identities.push_back(p.identity.empty() ? p.busName : p.identity);
+    }
+    std::ranges::sort(identities);
+    identities.erase(std::ranges::unique(identities).begin(), identities.end());
+    return identities.size();
+  }
+
 } // namespace
 
 MediaWidget::MediaWidget(MprisService* mpris, HttpClient* httpClient, wl_output* /*output*/, Options options)
@@ -36,197 +69,450 @@ MediaWidget::MediaWidget(MprisService* mpris, HttpClient* httpClient, wl_output*
   setPeek(options.peek && !options.albumArtOnly && !options.hideAlbumArt, options.peekDelayMs);
 }
 
+void MediaWidget::buildGroups(Renderer& renderer) {
+  const float scale = contentScale();
+
+  // Clear existing group views.
+  for (auto& g : m_groups) {
+    g.card = nullptr;
+    g.header = nullptr;
+    g.collapseBtn = nullptr;
+    g.appName = nullptr;
+    g.masterVolume = nullptr;
+    g.masterPlayPause = nullptr;
+    g.instancesContainer = nullptr;
+    g.instanceRows.clear();
+    g.instanceVolumes.clear();
+    g.instanceBusNames.clear();
+  }
+  m_groups.clear();
+
+  if (m_groupsContainer != nullptr) {
+    while (!m_groupsContainer->children().empty()) {
+      m_groupsContainer->removeChild(m_groupsContainer->children().front().get());
+    }
+  }
+
+  if (m_mpris == nullptr) {
+    return;
+  }
+
+  const auto players = m_mpris->listPlayers();
+  if (players.empty()) {
+    return;
+  }
+
+  // Group players by identity.
+  struct Group {
+    std::string identity;
+    std::vector<MprisPlayerInfo> players;
+    bool collapsed = true;
+  };
+  std::vector<Group> groups;
+  for (const auto& p : players) {
+    bool found = false;
+    for (auto& g : groups) {
+      if (g.identity == p.identity) {
+        g.players.push_back(p);
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      groups.push_back({p.identity, {p}});
+    }
+  }
+
+  std::ranges::sort(groups, {}, &Group::identity);
+
+  const float cardWidth = m_maxWidth * m_contentScale;
+  const float masterVolWidth = 60.0F * scale;
+
+  for (auto& g : groups) {
+    const auto* rep = pickRepresentative(g.players);
+    const std::string identity = g.identity.empty() ? rep->busName : g.identity;
+
+    // Card column.
+    auto card = ui::column(ui::FlexProps{
+        .align = FlexAlign::Stretch,
+        .gap = Style::spaceXs * scale,
+        .fill = colorSpecFromRole(ColorRole::Surface),
+        .radius = Style::scaledRadiusLg(scale),
+    });
+
+    // ---- Header row (clickable to toggle collapse) ----
+    auto header = ui::row(ui::FlexProps{
+        .align = FlexAlign::Center,
+        .gap = Style::spaceXs * scale,
+    });
+
+    // Chevron button.
+    auto collapseBtn = ui::button({
+        .glyph = g.collapsed ? "chevron-right" : "chevron-down",
+        .glyphSize = Style::fontSizeBody * scale * 0.75F,
+        .variant = ButtonVariant::Ghost,
+        .minWidth = Style::controlHeightSm * scale,
+        .minHeight = Style::controlHeightSm * scale,
+        .padding = Style::spaceXs * scale,
+        .radius = Style::scaledRadiusLg(scale),
+    });
+    collapseBtn->setOnClick([this, idx = m_groups.size()]() {
+      toggleGroup(idx);
+    });
+    header->addChild(std::move(collapseBtn));
+
+    // App name label.
+    auto appNameLbl = ui::label({
+        .text = identity,
+        .fontSize = Style::fontSizeBody * scale,
+        .fontWeight = FontWeight::Bold,
+        .color = colorSpecFromRole(ColorRole::Primary),
+        .flexGrow = 1.0F,
+    });
+    appNameLbl->setMaxWidth(cardWidth - masterVolWidth - Style::spaceSm * scale * 4.0F - Style::controlHeightSm * scale);
+    header->addChild(std::move(appNameLbl));
+
+    // Master volume slider.
+    auto masterVol = ui::slider({
+        .minValue = 0.0,
+        .maxValue = 1.0,
+        .step = 0.01,
+        .trackHeight = 4.0F * scale,
+        .thumbSize = 10.0F * scale,
+        .controlHeight = (Style::controlHeight + Style::spaceXs) * scale,
+        .wheelAdjustEnabled = false,
+        .width = masterVolWidth,
+    });
+    masterVol->setValue(rep->volume);
+    const std::string masterBusName = rep->busName;
+    masterVol->setOnValueChanged([this, idx = m_groups.size()](double value) {
+      setGroupVolume(idx, value);
+    });
+    header->addChild(std::move(masterVol));
+
+    // Master play/pause button.
+    auto masterPlayPause = ui::button({
+        .glyph = playPauseGlyph(rep->playbackStatus),
+        .variant = ButtonVariant::Primary,
+        .minWidth = Style::controlHeightSm * scale,
+        .minHeight = Style::controlHeightSm * scale,
+        .padding = Style::spaceSm * scale,
+        .radius = Style::scaledRadiusLg(scale),
+    });
+    masterPlayPause->setOnClick([this, idx = m_groups.size()]() {
+      if (idx < m_groups.size() && m_mpris != nullptr) {
+        const auto& g = m_groups[idx];
+        for (const auto& busName : g.instanceBusNames) {
+          m_mpris->playPause(busName);
+        }
+        this->requestUpdate();
+      }
+    });
+    header->addChild(std::move(masterPlayPause));
+
+    card->addChild(std::move(header));
+
+    // ---- Instances container (visible when expanded) ----
+    auto instancesContainer = ui::column(ui::FlexProps{
+        .align = FlexAlign::Stretch,
+        .gap = Style::spaceXs * scale,
+        .visible = !g.collapsed,
+    });
+
+    std::vector<std::string> instanceBusNames;
+    for (std::size_t i = 0; i < g.players.size(); ++i) {
+      const auto& player = g.players[i];
+
+      auto instanceRow = ui::row(ui::FlexProps{
+          .align = FlexAlign::Center,
+          .gap = Style::spaceXs * scale,
+      });
+
+      // Instance title.
+      auto titleLbl = ui::label({
+          .text = player.title.empty() ? player.identity : player.title,
+          .fontSize = Style::fontSizeCaption * scale,
+          .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
+          .maxLines = 1,
+          .ellipsize = TextEllipsize::End,
+          .flexGrow = 1.0F,
+      });
+      titleLbl->setMaxWidth(cardWidth - 60.0F * scale - Style::spaceSm * scale * 4.0F);
+      instanceRow->addChild(std::move(titleLbl));
+
+      // Instance volume slider.
+      auto instanceVol = ui::slider({
+          .minValue = 0.0,
+          .maxValue = 1.0,
+          .step = 0.01,
+          .trackHeight = 4.0F * scale,
+          .thumbSize = 10.0F * scale,
+          .controlHeight = (Style::controlHeight + Style::spaceXs) * scale,
+          .wheelAdjustEnabled = false,
+          .width = kMediaUnit * 3.5F * scale,
+      });
+      instanceVol->setValue(player.volume);
+      const std::string instBusName = player.busName;
+      instanceVol->setOnValueChanged([this, gIdx = m_groups.size(), iIdx = i](double value) {
+        setInstanceVolume(gIdx, iIdx, value);
+      });
+      instanceRow->addChild(std::move(instanceVol));
+
+      instancesContainer->addChild(std::move(instanceRow));
+      instanceBusNames.push_back(player.busName);
+    }
+
+    card->addChild(std::move(instancesContainer));
+
+    GroupView gv;
+    gv.card = static_cast<Flex*>(card.get());
+    gv.collapseBtn = nullptr;
+    gv.appName = nullptr;
+    gv.masterVolume = nullptr;
+    gv.masterPlayPause = nullptr;
+    gv.instancesContainer = static_cast<Flex*>(instancesContainer.get());
+    gv.collapsed = g.collapsed;
+    gv.busName = rep->busName;
+    gv.instanceBusNames = instanceBusNames;
+
+    // Resolve direct pointers from header children: [collapseBtn, appNameLbl, masterVol, masterPlayPause]
+    auto& headerChildren = header->children();
+    if (headerChildren.size() > 0) {
+      gv.collapseBtn = static_cast<Button*>(headerChildren.at(0).get());
+    }
+    if (headerChildren.size() > 1) {
+      gv.appName = static_cast<Label*>(headerChildren.at(1).get());
+    }
+    if (headerChildren.size() > 2) {
+      gv.masterVolume = static_cast<Slider*>(headerChildren.at(2).get());
+    }
+    if (headerChildren.size() > 3) {
+      gv.masterPlayPause = static_cast<Button*>(headerChildren.at(3).get());
+    }
+
+    // Resolve instance row containers and volume sliders.
+    if (gv.instancesContainer != nullptr) {
+      auto& instanceChildren = gv.instancesContainer->children();
+      for (std::size_t i = 0; i < instanceChildren.size(); ++i) {
+        auto* rowNode = static_cast<Flex*>(instanceChildren.at(i).get());
+        gv.instanceRows.push_back(rowNode);
+        auto& rowChildren = rowNode->children();
+        if (rowChildren.size() > 1) {
+          gv.instanceVolumes.push_back(static_cast<Slider*>(rowChildren.at(1).get()));
+        }
+      }
+    }
+
+    m_groups.push_back(std::move(gv));
+    m_groupsContainer->addChild(std::move(card));
+  }
+
+  m_groupsContainer->layout(renderer);
+}
+
+void MediaWidget::toggleGroup(std::size_t groupIdx) {
+  if (groupIdx >= m_groups.size()) {
+    return;
+  }
+  auto& g = m_groups[groupIdx];
+  g.collapsed = !g.collapsed;
+  if (g.collapseBtn != nullptr) {
+    g.collapseBtn->setGlyph(g.collapsed ? "chevron-right" : "chevron-down");
+  }
+  if (g.instancesContainer != nullptr) {
+    g.instancesContainer->setVisible(!g.collapsed);
+  }
+  this->requestUpdate();
+}
+
+void MediaWidget::setGroupVolume(std::size_t groupIdx, double volume) {
+  if (groupIdx >= m_groups.size() || m_mpris == nullptr) {
+    return;
+  }
+  auto& g = m_groups[groupIdx];
+  for (const auto& busName : g.instanceBusNames) {
+    m_mpris->setVolume(busName, volume);
+  }
+  this->requestUpdate();
+}
+
+void MediaWidget::setInstanceVolume(std::size_t groupIdx, std::size_t instanceIdx, double volume) {
+  if (groupIdx >= m_groups.size() || m_mpris == nullptr) {
+    return;
+  }
+  auto& g = m_groups[groupIdx];
+  if (instanceIdx >= g.instanceBusNames.size()) {
+    return;
+  }
+  m_mpris->setVolume(g.instanceBusNames[instanceIdx], volume);
+  this->requestUpdate();
+}
+
+void MediaWidget::refreshGroup(Renderer& renderer, std::size_t groupIdx, const MprisPlayerInfo& rep) {
+  if (groupIdx >= m_groups.size()) {
+    return;
+  }
+  auto& g = m_groups[groupIdx];
+
+  // App name.
+  if (g.appName != nullptr) {
+    const std::string text = rep.identity.empty() ? rep.busName : rep.identity;
+    if (g.appName->text() != text) {
+      g.appName->setText(text);
+    }
+  }
+
+  // Master play/pause glyph.
+  if (g.masterPlayPause != nullptr) {
+    bool anyPlaying = false;
+    bool anyPausable = false;
+    for (const auto& busName : g.instanceBusNames) {
+      if (auto it = m_mpris->players().find(busName); it != m_mpris->players().end()) {
+        if (it->second.playbackStatus == "Playing") {
+          anyPlaying = true;
+        }
+        if (it->second.canPlay || it->second.canPause) {
+          anyPausable = true;
+        }
+      }
+    }
+    g.masterPlayPause->setGlyph(anyPlaying ? "media-pause" : "media-play");
+    g.masterPlayPause->setEnabled(anyPausable);
+  }
+
+  // Master volume slider.
+  if (g.masterVolume != nullptr && !g.masterVolume->dragging()) {
+    g.masterVolume->setValue(rep.volume);
+  }
+
+  // Update each instance row.
+  for (std::size_t i = 0; i < g.instanceBusNames.size(); ++i) {
+    const auto& busName = g.instanceBusNames[i];
+    const MprisPlayerInfo* player = nullptr;
+    if (auto it = m_mpris->players().find(busName); it != m_mpris->players().end()) {
+      player = &it->second;
+    }
+    if (player == nullptr) {
+      continue;
+    }
+
+    // Instance volume slider.
+    if (i < g.instanceVolumes.size() && g.instanceVolumes[i] != nullptr && !g.instanceVolumes[i]->dragging()) {
+      g.instanceVolumes[i]->setValue(player->volume);
+    }
+  }
+}
+
 void MediaWidget::create() {
-  const float artSize = m_artSize * m_contentScale;
+  const float scale = contentScale();
+
   auto area = ui::inputArea({});
   area->setOnEnter([this](const InputArea::PointerData&) {
-    applyTitleScrollMode(m_label != nullptr && m_label->visible());
     this->requestUpdate();
   });
   area->setOnLeave([this] {
-    applyTitleScrollMode(m_label != nullptr && m_label->visible());
     this->requestUpdate();
   });
   m_area = area.get();
 
-  area->addChild(
-      ui::progressBar(
-          {.out = &m_progressBar,
-           .fill = scaleAlpha(widgetForegroundOr(colorSpecFromRole(ColorRole::Primary)), 0.25F),
-           .track = clearColorSpec(),
-           .visible = false,
-           .participatesInLayout = false,
-           .configure = [](ProgressBar& bar) {
-             bar.setZIndex(-1);
-             bar.setHitTestVisible(false);
-             bar.setProgress(0.0F);
-           }}
-      )
-  );
-  area->addChild(
-      ui::image({
-          .out = &m_art,
-          .fit = ImageFit::Cover,
-          .radius = resolvedBarCapsuleRadius(artSize, artSize),
-          .width = artSize,
-          .height = artSize,
-      })
-  );
-
-  area->addChild(
-      ui::label({
-          .out = &m_label,
-          .fontSize = Style::fontSizeBody * fontScale(),
-          .fontWeight = labelFontWeight(),
-          .fontFamily = labelFontFamily(),
-          .color = widgetForegroundOr(colorSpecFromRole(ColorRole::OnSurface)),
-          .maxWidth = m_maxWidth * m_contentScale,
-          .maxLines = 1,
-          .autoScroll = false,
-      })
-  );
-
-  area->addChild(
-      ui::glyph({
-          .out = &m_emptyGlyph,
-          .glyph = "music-off",
-          .glyphSize = Style::baseGlyphSize * m_contentScale,
-          .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
-          .visible = false,
-      })
-  );
+  // Groups container — one collapsible card per app-identity group.
+  auto groupsContainer = ui::column({
+      .out = &m_groupsContainer,
+      .align = FlexAlign::Stretch,
+      .gap = Style::spaceXs * scale,
+  });
+  area->addChild(std::move(groupsContainer));
 
   setRoot(std::move(area));
 }
 
 void MediaWidget::doLayout(Renderer& renderer, float containerWidth, float containerHeight) {
   auto* rootNode = root();
-  if (rootNode == nullptr
-      || m_art == nullptr
-      || m_label == nullptr
-      || m_emptyGlyph == nullptr
-      || m_progressBar == nullptr) {
+  if (rootNode == nullptr || m_groupsContainer == nullptr) {
     return;
   }
+
   const bool wasVertical = m_isVertical;
   m_isVertical = containerHeight > containerWidth;
-  const auto active = activePlayer();
-  syncState(renderer, active);
 
-  const bool artOnly = m_isVertical || m_albumArtOnly;
-  const float maxLength = std::max(0.0F, m_maxWidth * m_contentScale);
-  const float minLength = std::clamp(m_minWidth * m_contentScale, 0.0F, maxLength);
-  const bool showProgressFill = progressFillEligible(active);
+  rootNode->setSize(containerWidth, containerHeight);
+  rootNode->layout(renderer);
 
-  m_label->setColor(
-      m_lastPlaybackStatus == "Playing" ? widgetForegroundOr(colorSpecFromRole(ColorRole::OnSurface))
-                                        : colorSpecFromRole(ColorRole::OnSurfaceVariant)
-  );
-  m_emptyGlyph->setGlyph(active.has_value() ? "disc" : "music-off");
-  m_emptyGlyph->setGlyphSize(Style::baseGlyphSize * m_contentScale);
-  m_emptyGlyph->setColor(colorSpecFromRole(ColorRole::OnSurfaceVariant));
-  m_emptyGlyph->measure(renderer);
+  const float contentWidth = std::max(0.0F, containerWidth);
+  m_groupsContainer->setSize(contentWidth, 0.0F);
+  m_groupsContainer->layout(renderer);
 
-  const bool hideAlbumArt = m_hideAlbumArt && !m_isVertical;
-  const bool showArtSlot = !hideAlbumArt && m_art->hasImage();
-
-  // Clamp art to the label's single-line height so oversized art_size cannot
-  // distort the bar capsule. The bar uses a uniform cross-axis extent derived
-  // from the same reference metrics.
-  float artSize = 0.0F;
-  if (showArtSlot) {
-    const float requestedArtSize = m_artSize * m_contentScale;
-    artSize = artOnly ? requestedArtSize : std::min(requestedArtSize, m_label->height());
-    m_art->setVisible(true);
-    m_art->setSize(artSize, artSize);
-    m_art->setRadius(resolvedBarCapsuleRadius(artSize, artSize));
-  } else {
-    m_art->setVisible(false);
-    m_art->setSize(0.0F, 0.0F);
-    m_art->setRadius(0.0F);
-  }
-
-  const bool showEmptyGlyph = !showArtSlot && !hideAlbumArt;
-  m_label->setVisible(!artOnly && !m_label->text().empty());
-  m_emptyGlyph->setVisible(showEmptyGlyph);
-  const bool showLabel = m_label->visible();
-  applyTitleScrollMode(showLabel);
-
-  const float leadingWidth = showArtSlot ? artSize : (showEmptyGlyph ? m_emptyGlyph->width() : 0.0F);
-  const float spacing = showLabel && leadingWidth > 0.0F ? Style::spaceXs : 0.0F;
-  const float labelMaxWidth = showLabel ? std::max(0.0F, maxLength - leadingWidth - spacing) : 0.0F;
-  m_label->setMaxWidth(labelMaxWidth);
-  m_label->measure(renderer);
-
-  float contentHeight = showLabel ? m_label->height() : 0.0F;
-  if (showArtSlot) {
-    contentHeight = std::max(contentHeight, artSize);
-  }
-  if (showEmptyGlyph) {
-    contentHeight = std::max(contentHeight, m_emptyGlyph->height());
-  }
-  if (artOnly) {
-    if (showArtSlot) {
-      m_art->setPosition(0.0F, 0.0F);
-      rootNode->setSize(artSize, artSize);
-    } else if (showEmptyGlyph) {
-      m_art->setPosition(0.0F, 0.0F);
-      m_emptyGlyph->setPosition(0.0F, 0.0F);
-      rootNode->setSize(m_emptyGlyph->width(), m_emptyGlyph->height());
-    } else {
-      m_art->setPosition(0.0F, 0.0F);
-      m_emptyGlyph->setPosition(0.0F, 0.0F);
-      rootNode->setSize(0.0F, 0.0F);
+  // Layout each group card.
+  for (auto& g : m_groups) {
+    if (g.card != nullptr) {
+      g.card->setSize(contentWidth, 0.0F);
+      g.card->layout(renderer);
     }
-  } else {
-    const float contentWidth = leadingWidth + spacing + (showLabel ? m_label->width() : 0.0F);
-    rootNode->setSize(std::clamp(contentWidth, minLength, maxLength), contentHeight);
-    const bool glyphAfter = m_glyphPosition == GlyphPosition::After;
-    const float glyphX = glyphAfter ? rootNode->width() - leadingWidth : 0.0F;
-    m_art->setPosition(glyphX, std::round((contentHeight - artSize) * 0.5F));
-    m_emptyGlyph->setPosition(glyphX, std::round((contentHeight - m_emptyGlyph->height()) * 0.5F));
-    m_label->setPosition(glyphAfter ? 0.0F : leadingWidth + spacing, (contentHeight - m_label->height()) * 0.5F);
-  }
-  const float peekOffset =
-      applyPeek(rootNode->width(), artOnly ? rootNode->width() : leadingWidth, m_glyphPosition, false);
-  if (peekOffset != 0.0F) {
-    m_art->setPosition(m_art->x() + peekOffset, m_art->y());
-    m_emptyGlyph->setPosition(m_emptyGlyph->x() + peekOffset, m_emptyGlyph->y());
-    m_label->setPosition(m_label->x() + peekOffset, m_label->y());
-  }
-  m_progressBar->setVisible(showProgressFill);
-  if (showProgressFill) {
-    const float fillWidth = rootNode->width();
-    const float fillHeight = rootNode->height();
-    m_progressBar->setPosition(0.0F, 0.0F);
-    m_progressBar->setSize(fillWidth, fillHeight);
-    m_progressBar->setRadius(resolvedBarCapsuleRadius(fillWidth, fillHeight));
-  }
-  // The update phase owns the fill value and the timer, and it runs before layout. Re-enter it when
-  // a layout-only pass changes an input it cannot observe, so the fill never shows a stale value and
-  // the timer cannot stay unarmed while the fill is on screen.
-  if (m_isVertical != wasVertical || showProgressFill != m_progressFillVisible) {
-    m_progressFillVisible = showProgressFill;
-    requestUpdate();
   }
 }
 
 void MediaWidget::doUpdate(Renderer& renderer) {
-  const auto active = activePlayer();
-  syncState(renderer, active);
-  syncProgress(active);
+  std::vector<MprisPlayerInfo> players;
+  if (m_mpris != nullptr) {
+    players = m_mpris->listPlayers();
+  }
+
+  // Show/hide based on presence of players.
+  const bool noPlayers = players.empty();
+  syncWidgetVisibility(!noPlayers);
+
+  // Rebuild groups if structure changed.
+  bool needsRebuild = m_groups.size() != groupsCountByIdentity(players);
+  if (!needsRebuild && m_mpris != nullptr) {
+    std::vector<std::string> currentIdentities;
+    currentIdentities.reserve(players.size());
+    for (const auto& p : players) {
+      currentIdentities.push_back(p.identity.empty() ? p.busName : p.identity);
+    }
+    std::ranges::sort(currentIdentities);
+    std::vector<std::string> groupIdentities;
+    groupIdentities.reserve(m_groups.size());
+    for (const auto& g : m_groups) {
+      if (auto it = m_mpris->players().find(g.busName); it != m_mpris->players().end()) {
+        groupIdentities.push_back(it->second.identity.empty() ? it->second.busName : it->second.identity);
+      }
+    }
+    std::ranges::sort(groupIdentities);
+    needsRebuild = currentIdentities != groupIdentities;
+  }
+
+  if (needsRebuild) {
+    buildGroups(renderer);
+  }
+
+  // Update each group with its representative player.
+  std::size_t playerIdx = 0;
+  for (auto& g : m_groups) {
+    const MprisPlayerInfo* rep = nullptr;
+    for (std::size_t i = playerIdx; i < players.size(); ++i) {
+      if (g.busName == players[i].busName) {
+        rep = &players[i];
+        playerIdx = i + 1;
+        break;
+      }
+    }
+    if (rep == nullptr && !m_groups.empty()) {
+      rep = &players[playerIdx];
+      playerIdx++;
+    }
+    if (rep != nullptr) {
+      refreshGroup(renderer, static_cast<std::size_t>(&g - m_groups.data()), *rep);
+    }
+  }
 }
 
 bool MediaWidget::needsFrameTick() const {
-  // hasImage() already implies the art slot is shown: syncState() clears the art when hide_album_art is set. Do not
-  // test visible() here, syncState() runs before doLayout() reveals the art slot for a newly loaded image.
-  return m_rotateAlbumArt && m_lastPlaybackStatus == "Playing" && m_art != nullptr && m_art->hasImage();
+  return m_rotateAlbumArt && m_art != nullptr && m_art->hasImage();
 }
 
 void MediaWidget::onFrameTick(float deltaMs) {
   constexpr float kRotationsPerSecond = 0.1F;
   constexpr float kTwoPi = 2.0F * std::numbers::pi_v<float>;
-  // The first tick after a pause carries the whole idle gap; clamp it so resuming does not jump the artwork.
   constexpr float kMaxStepMs = 50.0F;
 
   m_artRotation += (kTwoPi * kRotationsPerSecond) * (std::min(deltaMs, kMaxStepMs) / 1000.0F);
@@ -240,15 +526,7 @@ void MediaWidget::onFrameTick(float deltaMs) {
 }
 
 void MediaWidget::applyTitleScrollMode(bool titleVisible) {
-  if (m_label == nullptr) {
-    return;
-  }
-
-  const bool shouldScroll = titleVisible
-      && (m_titleScrollMode == MediaTitleScrollMode::Always
-          || (m_titleScrollMode == MediaTitleScrollMode::OnHover && m_area != nullptr && m_area->hovered()));
-  m_label->setAutoScroll(shouldScroll);
-  m_label->setAutoScrollOnlyWhenHovered(false);
+  // No scrolling label in group mode.
 }
 
 void MediaWidget::syncWidgetVisibility(bool showWidget) {
@@ -260,148 +538,16 @@ void MediaWidget::syncWidgetVisibility(bool showWidget) {
   }
 }
 
-std::optional<MprisPlayerInfo> MediaWidget::activePlayer() const {
-  return m_mpris != nullptr ? m_mpris->activePlayer() : std::nullopt;
+void MediaWidget::syncProgress(const std::optional<MprisPlayerInfo>& active) {
+  // Progress bar not used in group mode.
 }
 
 bool MediaWidget::progressFillEligible(const std::optional<MprisPlayerInfo>& active) const noexcept {
-  return m_showProgress && !m_isVertical && !m_albumArtOnly && active.has_value() && active->lengthUs > 0;
+  return false;
 }
 
-void MediaWidget::syncProgress(const std::optional<MprisPlayerInfo>& active) {
-  if (m_progressBar == nullptr) {
-    return;
-  }
-  // Reset while ineligible so a later reveal cannot flash the previous track's position.
-  if (!progressFillEligible(active)) {
-    m_progressTimer.stop();
-    if (m_progressBar->progress() != 0.0F) {
-      m_progressBar->setProgress(0.0F);
-      requestRedraw();
-    }
-    return;
-  }
-
-  const float progress = static_cast<float>(active->positionUs) / static_cast<float>(active->lengthUs);
-  if (std::abs(progress - m_progressBar->progress()) > 0.0005F) {
-    m_progressBar->setProgress(progress);
-    requestRedraw();
-  }
-  if (active->playbackStatus != "Playing") {
-    m_progressTimer.stop();
-    return;
-  }
-  constexpr float kRateEpsilon = 0.0001F;
-  const float absRate = std::abs(static_cast<float>(active->rate));
-  if (absRate <= kRateEpsilon) {
-    m_progressTimer.stop();
-    return;
-  }
-  // One wakeup per pixel of travel: a 3-minute track in a 200 px widget moves a pixel every ~900 ms.
-  const float fillWidth = std::max(1.0F, m_progressBar->width());
-  const auto intervalMs = static_cast<std::int64_t>(
-      std::clamp(static_cast<float>(active->lengthUs / 1000) / (fillWidth * absRate), 250.0F, 1000.0F)
-  );
-  m_progressTimer.start(std::chrono::milliseconds(intervalMs), [this] { requestUpdate(); });
-}
-
-void MediaWidget::syncState(Renderer& renderer, const std::optional<MprisPlayerInfo>& active) {
-  if (m_art == nullptr || m_label == nullptr) {
-    return;
-  }
-
-  const bool playing = active.has_value() && active->playbackStatus == "Playing";
-  const bool showWidget = active.has_value() ? (!m_hideWhenIdle || playing) : !m_hideWhenNoMedia;
-  syncWidgetVisibility(showWidget);
-  if (!showWidget) {
-    applyTitleScrollMode(false);
-    m_lastPlaybackStatus.clear();
-    return;
-  }
-
-  std::string playbackStatus;
-  std::string displayText = i18n::tr("bar.widgets.media.nothing-playing");
-  std::string artUrl;
-
-  if (active.has_value()) {
-    playbackStatus = active->playbackStatus;
-    displayText = buildDisplayText(*active, m_hideArtist, m_artistFirst);
-    artUrl = effectiveArtUrl(*active);
-  }
-
-  const bool textChanged = displayText != m_lastText;
-  const bool artChanged = artUrl != m_lastArtUrl;
-  const bool playbackChanged = playbackStatus != m_lastPlaybackStatus;
-  const bool artAwaitingDecode = !artUrl.empty() && !m_art->hasImage();
-  if (!textChanged && !artChanged && !playbackChanged && !artAwaitingDecode) {
-    return;
-  }
-
-  if (playbackChanged && !textChanged && !artChanged && !artAwaitingDecode) {
-    m_lastPlaybackStatus = playbackStatus;
-    m_label->setColor(
-        m_lastPlaybackStatus == "Playing" ? widgetForegroundOr(colorSpecFromRole(ColorRole::OnSurface))
-                                          : colorSpecFromRole(ColorRole::OnSurfaceVariant)
-    );
-    if (needsFrameTick()) {
-      requestFrameTick();
-    }
-    requestRedraw();
-    return;
-  }
-
-  m_lastText = displayText;
-  m_lastArtUrl = artUrl;
-  m_lastPlaybackStatus = playbackStatus;
-
-  if (textChanged) {
-    m_label->setText(m_lastText);
-  }
-  m_label->setColor(
-      m_lastPlaybackStatus == "Playing" ? widgetForegroundOr(colorSpecFromRole(ColorRole::OnSurface))
-                                        : colorSpecFromRole(ColorRole::OnSurfaceVariant)
-  );
-
-  const int artDecodePx = static_cast<int>(std::round(64.0F * m_contentScale));
-  if (artChanged) {
-    m_artRotation = 0.0F;
-    m_art->setRotation(0.0F);
-    if (m_hideAlbumArt) {
-      m_art->clear(renderer);
-    } else {
-      const std::string artPath = resolveArtworkSource(
-          m_httpClient, m_pendingArtDownloads, m_lastArtUrl, [this] { requestUpdate(); }, m_aliveGuard
-      );
-      if (!artPath.empty()) {
-        if (!m_art->setSourceFile(renderer, artPath, artDecodePx, true, true)) {
-          kLog.warn(R"(artwork load failed url="{}" path="{}")", m_lastArtUrl, artPath);
-          m_art->clear(renderer);
-        } else {
-          kLog.debug(R"(artwork loaded url="{}" path="{}")", m_lastArtUrl, artPath);
-        }
-      } else {
-        if (!m_lastArtUrl.empty()) {
-          kLog.debug("artwork unresolved url=\"{}\"", m_lastArtUrl);
-        }
-        m_art->clear(renderer);
-      }
-    }
-  } else if (!m_lastArtUrl.empty() && !m_art->hasImage() && !m_hideAlbumArt) {
-    const std::string artPath = cachedArtworkPath(m_lastArtUrl);
-    if (!artPath.empty() && m_art->setSourceFile(renderer, artPath, artDecodePx, false, true)) {
-      requestRedraw();
-    }
-  }
-
-  if (needsFrameTick()) {
-    requestFrameTick();
-  }
-
-  if (textChanged || artChanged) {
-    requestUpdate();
-  } else {
-    requestRedraw();
-  }
+std::optional<MprisPlayerInfo> MediaWidget::activePlayer() const {
+  return m_mpris != nullptr ? m_mpris->activePlayer() : std::nullopt;
 }
 
 std::string MediaWidget::buildDisplayText(const MprisPlayerInfo& player, bool hideArtist, bool artistFirst) {

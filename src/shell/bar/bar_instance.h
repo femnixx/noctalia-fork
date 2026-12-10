@@ -269,11 +269,12 @@ struct NotchDashboard {
 
   // Tab 7 — Search / App Launcher
   Input* searchInput = nullptr;
-  Node* searchResultsList = nullptr;
+  ScrollView* searchResultsList = nullptr;
   std::vector<Node*> searchAppCards;
   std::vector<Node*> searchResultNodes;  // All dynamically created result nodes (cards, icons, labels, areas)
   Label* searchEmptyLabel = nullptr;
   bool searchEmptyShown = false;
+  float searchScrollY = 0.0F;
   struct SearchApp { std::string name; std::string exec; std::string path; };
   std::vector<SearchApp> searchAllApps;
 
@@ -298,6 +299,21 @@ struct NotchDashboard {
   float soundAppsScrollY = 0.0F;          // persistent smooth scroll offset for app list
   Label* soundEmptyLabel = nullptr;       // "No active audio applications" label
 
+  // Collapsed-by-default app groups for Tab 8 sound streams.
+  struct SoundGroupView {
+    std::vector<Slider*> instanceSliders; // per-stream volume sliders (visible when expanded)
+    std::vector<Node*> instanceRows;      // per-stream row nodes
+    Node* headerCard = nullptr;           // group header card node (for scroll positioning)
+    Node* containerCard = nullptr;        // container background card (only for grouped)
+    Slider* masterSlider = nullptr;       // master volume slider for the group
+    Button* masterMuteBtn = nullptr;      // master mute toggle for the group
+    Glyph* chevronGlyph = nullptr;        // chevron glyph (flips on collapse/expand)
+    std::string busName;                  // rep node name (group identity key)
+    bool collapsed = true;                // collapsed by default
+    bool isSingle = false;                // single-instance app: no grouping wrapper
+  };
+  std::vector<SoundGroupView> soundGroups;
+
   // Tab 9 — Bluetooth Devices (2-card layout: Connected left + Unified Devices right)
   Node* btConnectedCard = nullptr;     // Left card: power controls + connected device telemetry
   Box* btPowerTrack = nullptr;         // Custom power toggle track box
@@ -320,6 +336,10 @@ struct NotchDashboard {
   std::vector<Node*> btDeviceSlotContents[3];           // Content nodes per slot (for cleanup)
   float btDevicesScrollY = 0.0F;       // Unified list scroll offset
   bool needsBluetoothRefresh = false;  // Set by Bluetooth state/devices callbacks to force a refresh
+  bool m_bluetoothScanRequested = false;  // Tab/scan-button wants discovery running
+  bool m_bluetoothPowerOnPending = false; // Power-on already requested; wait for adapter to power up
+  std::size_t m_bluetoothLastActiveTab = 0; // Tracks tab transitions to auto-start discovery on open
+  Label* btNoMatchesLabel = nullptr;    // "No matching devices" empty-state for the search filter
 
   // Tab 10 — System Performance
   Label* sysCpuPct = nullptr;

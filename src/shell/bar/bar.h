@@ -184,6 +184,7 @@ std::unique_ptr<Flex> makeHoverButton(BarInstance& instance, const std::string& 
   void rebuildNotchTabCalendarDayGrid(BarInstance& instance);
   void buildNotchTabSearch(BarInstance& instance);
   void buildNotchTabSound(BarInstance& instance);
+  void layoutSoundGroups(BarInstance& instance, Renderer& renderer);
   void buildNotchTabBluetooth(BarInstance& instance);
   void buildNotchTabSystem(BarInstance& instance);
   void buildNotchTabSnippets(BarInstance& instance);

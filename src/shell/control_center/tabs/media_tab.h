@@ -14,6 +14,7 @@
 
 class Button;
 class ContextMenuPopup;
+class Flex;
 class HttpClient;
 class Image;
 class Label;
@@ -51,9 +52,18 @@ private:
 
   void openPlayerMenu();
 
+  // Build (or rebuild) one collapsible card per app-identity group.
+  void buildGroups(Renderer& renderer);
+  // Toggle a group between collapsed and expanded.
+  void toggleGroup(std::size_t groupIdx);
+  // Set volume for all instances in a group (master slider).
+  void setGroupVolume(std::size_t groupIdx, double volume);
+  // Set volume for a single instance.
+  void setInstanceVolume(std::size_t groupIdx, std::size_t instanceIdx, double volume);
+  // Refresh the content of an existing group card for the given representative player.
+  void refreshGroup(Renderer& renderer, std::size_t groupIdx, const MprisPlayerInfo& rep);
+
   // Guard token for deferred callbacks that run on the next main-loop tick.
-  // Callbacks capture a weak_ptr so they can detect destruction without
-  // relying on a raw this pointer staying valid.
   std::shared_ptr<void> m_aliveGuard = std::make_shared<int>(0);
 
   MprisService* m_mpris = nullptr;
@@ -67,26 +77,33 @@ private:
 
   Flex* m_rootLayout = nullptr;
   Flex* m_mediaColumn = nullptr;
+  Flex* m_groupsContainer = nullptr;
   Flex* m_visualizerColumn = nullptr;
   Flex* m_visualizerBody = nullptr;
   AudioVisualizer* m_visualizerSpectrum = nullptr;
   Button* m_toggleVisualizerButton = nullptr;
   bool m_showVisualizer = true;
-  Image* m_artwork = nullptr;
-  Flex* m_artworkRow = nullptr;
-  Flex* m_nowCard = nullptr;
-  Flex* m_mediaStack = nullptr;
   Button* m_playerMenuButton = nullptr;
   std::unique_ptr<ContextMenuPopup> m_playerMenuPopup;
-  Label* m_trackTitle = nullptr;
-  Label* m_trackArtist = nullptr;
-  Label* m_trackAlbum = nullptr;
-  Slider* m_progressSlider = nullptr;
-  Button* m_prevButton = nullptr;
-  Button* m_playPauseButton = nullptr;
-  Button* m_nextButton = nullptr;
-  Button* m_repeatButton = nullptr;
-  Button* m_shuffleButton = nullptr;
+  Flex* m_emptyState = nullptr;
+  Label* m_emptyLabel = nullptr;
+
+  // One view per app-identity group.
+  struct GroupView {
+    Flex* card = nullptr;
+    Flex* header = nullptr;             // Clickable header row (toggle collapse)
+    Label* appName = nullptr;           // App identity label
+    Button* collapseBtn = nullptr;      // ▼ / ► chevron
+    Slider* masterVolume = nullptr;     // Master volume slider (always visible)
+    Button* masterPlayPause = nullptr;  // Master play/pause toggle (always visible)
+    Flex* instancesContainer = nullptr; // Column of instance rows (visible when expanded)
+    std::vector<Flex*> instanceRows;    // Per-instance row containers
+    std::vector<Slider*> instanceVolumes; // Per-instance volume sliders
+    std::vector<std::string> instanceBusNames;
+    bool collapsed = true;
+    std::string busName; // representative bus name for controls
+  };
+  std::vector<GroupView> m_groups;
 
   std::string m_lastArtPath;
   std::string m_lastBusName;

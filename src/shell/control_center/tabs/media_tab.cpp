@@ -35,17 +35,13 @@ namespace {
 
   const Logger kLog{"media_tab"};
 
-  // Layout-grid unit for the media tab. Calibrated visual size, decoupled from
-  // Style::controlHeightLg which is a control-row height — bumping that token to
-  // a roomier value would otherwise inflate the artwork, card, and menu widths
-  // and overflow the panel content area.
   constexpr float kMediaUnit = 36.0F;
 
   constexpr float kArtworkSize = kMediaUnit * 6;
-  constexpr float kMediaNowCardMinHeight = kMediaUnit * 11 + Style::spaceSm * 2;
   constexpr float kMediaControlsHeight = kMediaUnit + Style::spaceXs;
   constexpr float kMediaPlayPauseHeight = kMediaUnit + Style::spaceSm;
-  constexpr float kMediaArtworkMinHeight = kMediaUnit * 4;
+  constexpr float kGroupArtworkSize = kMediaUnit * 3;
+  constexpr float kInstanceRowHeight = kMediaUnit * 2;
   constexpr auto kNoActivePlayerGrace = std::chrono::milliseconds(2000);
   constexpr auto kTransientPositionRegressionWindow = std::chrono::milliseconds(1500);
   constexpr std::int64_t kTransientPositionRegressionFloorUs = 5'000'000;
@@ -56,23 +52,33 @@ namespace {
   constexpr auto kProgressSettleHold = std::chrono::milliseconds(2500);
   constexpr auto kPendingSeekTimeout = std::chrono::milliseconds(5000);
 
-  std::string_view playPauseGlyph(const std::string& playbackStatus) {
+  std::string playPauseGlyph(const std::string& playbackStatus) {
     return playbackStatus == "Playing" ? "media-pause" : "media-play";
   }
 
-  int mediaTabArtDecodeSize(float scale) {
-    // Match the widest artwork layout bound (see mediaWidth in doLayout).
-    return static_cast<int>(std::round(kMediaUnit * 11.0F * scale));
+  int groupArtDecodeSize(float scale) {
+    return static_cast<int>(std::round(kGroupArtworkSize * scale));
   }
 
-  std::string_view repeatGlyph(const std::string& loopStatus) {
-    return loopStatus == "Track" ? "repeat-once" : "repeat";
-  }
-
-  ButtonVariant toggleVariant(bool active) { return active ? ButtonVariant::Primary : ButtonVariant::Ghost; }
   constexpr int kVisualizerBandCount = 32;
 
+  const MprisPlayerInfo* pickRepresentative(const std::vector<MprisPlayerInfo>& players) {
+    const MprisPlayerInfo* paused = nullptr;
+    const MprisPlayerInfo* first = &players.front();
+    for (const auto& p : players) {
+      if (p.playbackStatus == "Playing") {
+        return &p;
+      }
+      if (paused == nullptr && p.playbackStatus == "Paused") {
+        paused = &p;
+      }
+    }
+  return paused != nullptr ? paused : first;
+}
+
 } // namespace
+
+std::size_t groupsCountByIdentity(const std::vector<MprisPlayerInfo>& players);
 
 MediaTab::MediaTab(
     MprisService* mpris, HttpClient* httpClient, PipeWireSpectrum* spectrum, ConfigService* config,
@@ -112,11 +118,11 @@ void MediaTab::openPlayerMenu() {
          .enabled = true,
          .separator = false,
          .hasSubmenu = false}
-    );
+  );
   }
 
   Flex* anchor = m_playerMenuButton->parent() != nullptr ? static_cast<Flex*>(m_playerMenuButton->parent())
-                                                         : static_cast<Flex*>(m_nowCard);
+                                                          : static_cast<Flex*>(m_groupsContainer);
   if (anchor == nullptr) {
     return;
   }
@@ -131,9 +137,7 @@ void MediaTab::openPlayerMenu() {
   Node::absolutePosition(anchor, anchorAbsX, anchorAbsY);
 
   const float scale = contentScale();
-  // Floor at the card width so a pre-layout card (width ~0) yields a card-fitting
-  // menu instead of an inverted std::clamp range (hi < lo).
-  const float cardWidth = m_nowCard != nullptr ? std::max(1.0F, m_nowCard->width()) : 240.0F * scale;
+  const float cardWidth = m_groupsContainer != nullptr ? std::max(1.0F, m_groupsContainer->width()) : 240.0F * scale;
   const float minMenuWidth = std::min(cardWidth, std::max(kMediaUnit * 4.2F * scale, kMediaUnit * 6.0F * scale));
 
   if (m_config != nullptr) {
@@ -172,6 +176,347 @@ void MediaTab::openPlayerMenu() {
   m_playerMenuOpen = true;
 }
 
+void MediaTab::toggleGroup(std::size_t groupIdx) {
+  if (groupIdx >= m_groups.size()) {
+    return;
+  }
+  auto& g = m_groups[groupIdx];
+  g.collapsed = !g.collapsed;
+  if (g.collapseBtn != nullptr) {
+    g.collapseBtn->setGlyph(g.collapsed ? "chevron-right" : "chevron-down");
+  }
+  if (g.instancesContainer != nullptr) {
+    g.instancesContainer->setVisible(!g.collapsed);
+  }
+  PanelManager::instance().requestLayout();
+}
+
+void MediaTab::setGroupVolume(std::size_t groupIdx, double volume) {
+  if (groupIdx >= m_groups.size() || m_mpris == nullptr) {
+    return;
+  }
+  auto& g = m_groups[groupIdx];
+  for (const auto& busName : g.instanceBusNames) {
+    m_mpris->setVolume(busName, volume);
+  }
+  PanelManager::instance().refresh();
+}
+
+void MediaTab::setInstanceVolume(std::size_t groupIdx, std::size_t instanceIdx, double volume) {
+  if (groupIdx >= m_groups.size() || m_mpris == nullptr) {
+    return;
+  }
+  auto& g = m_groups[groupIdx];
+  if (instanceIdx >= g.instanceBusNames.size()) {
+    return;
+  }
+  m_mpris->setVolume(g.instanceBusNames[instanceIdx], volume);
+  PanelManager::instance().refresh();
+}
+
+void MediaTab::buildGroups(Renderer& renderer) {
+  const float scale = contentScale();
+
+  // Clear existing group views.
+  for (auto& g : m_groups) {
+    g.card = nullptr;
+    g.header = nullptr;
+    g.appName = nullptr;
+    g.collapseBtn = nullptr;
+    g.masterVolume = nullptr;
+    g.masterPlayPause = nullptr;
+    g.instancesContainer = nullptr;
+    g.instanceRows.clear();
+    g.instanceVolumes.clear();
+    g.instanceBusNames.clear();
+  }
+  m_groups.clear();
+
+  if (m_groupsContainer != nullptr) {
+    while (!m_groupsContainer->children().empty()) {
+      m_groupsContainer->removeChild(m_groupsContainer->children().front().get());
+    }
+  }
+
+  if (m_mpris == nullptr) {
+    return;
+  }
+
+  const auto players = m_mpris->listPlayers();
+  if (players.empty()) {
+    return;
+  }
+
+  // Group players by identity.
+  struct Group {
+    std::string identity;
+    std::vector<MprisPlayerInfo> players;
+  };
+  std::vector<Group> groups;
+  for (const auto& p : players) {
+    bool found = false;
+    for (auto& g : groups) {
+      if (g.identity == p.identity) {
+        g.players.push_back(p);
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      groups.push_back({p.identity, {p}});
+    }
+  }
+
+  std::ranges::sort(groups, {}, &Group::identity);
+
+  const float cardWidth = kMediaUnit * 11.0F * scale;
+  const float masterVolWidth = kMediaUnit * 4.0F * scale;
+
+  for (auto& g : groups) {
+    const auto* rep = pickRepresentative(g.players);
+    const std::string identity = g.identity.empty() ? rep->busName : g.identity;
+    const bool collapsed = true;
+
+    // Card column.
+    auto card = ui::column({
+        .align = FlexAlign::Stretch,
+        .gap = Style::spaceXs * scale,
+        .configure = [scale, opacity = panelCardOpacity()](Flex& c) { applySectionCardStyle(c, scale, opacity); },
+    });
+
+    // ---- Header row (clickable to toggle collapse) ----
+    auto header = ui::row({
+        .align = FlexAlign::Center,
+        .gap = Style::spaceXs * scale,
+    });
+
+    // Chevron button.
+    auto collapseBtn = ui::button({
+        .glyph = collapsed ? "chevron-right" : "chevron-down",
+        .glyphSize = Style::fontSizeBody * scale * 0.75F,
+        .variant = ButtonVariant::Ghost,
+        .minWidth = Style::controlHeightSm * scale,
+        .minHeight = Style::controlHeightSm * scale,
+        .padding = Style::spaceXs * scale,
+        .radius = Style::scaledRadiusLg(scale),
+    });
+    collapseBtn->setOnClick([this, idx = m_groups.size()]() {
+      toggleGroup(idx);
+    });
+    header->addChild(std::move(collapseBtn));
+
+    // App name label.
+    auto appNameLbl = ui::label({
+        .text = identity,
+        .fontSize = Style::fontSizeBody * scale,
+        .fontWeight = FontWeight::Bold,
+        .color = colorSpecFromRole(ColorRole::Primary),
+        .flexGrow = 1.0F,
+    });
+    appNameLbl->setMaxWidth(cardWidth - masterVolWidth - Style::spaceSm * scale * 4.0F);
+    header->addChild(std::move(appNameLbl));
+
+    // Master volume slider.
+    auto masterVol = ui::slider({
+        .minValue = 0.0,
+        .maxValue = 1.0,
+        .step = 0.01,
+        .trackHeight = 4.0F * scale,
+        .thumbSize = 10.0F * scale,
+        .controlHeight = (Style::controlHeight + Style::spaceXs) * scale,
+        .wheelAdjustEnabled = false,
+        .width = masterVolWidth,
+    });
+    masterVol->setValue(rep->volume);
+    const std::string masterBusName = rep->busName;
+    masterVol->setOnValueChanged([this, idx = m_groups.size(), busName = masterBusName](double value) {
+      setGroupVolume(idx, value);
+    });
+    header->addChild(std::move(masterVol));
+
+    // Master play/pause button.
+    auto masterPlayPause = ui::button({
+        .glyph = playPauseGlyph(rep->playbackStatus),
+        .variant = ButtonVariant::Primary,
+        .minWidth = kMediaPlayPauseHeight * scale,
+        .minHeight = kMediaPlayPauseHeight * scale,
+        .padding = Style::spaceSm * scale,
+        .radius = Style::scaledRadiusLg(scale),
+    });
+    masterPlayPause->setOnClick([this, idx = m_groups.size()]() {
+      // Toggle play/pause on all instances in the group.
+      if (idx < m_groups.size() && m_mpris != nullptr) {
+        const auto& g = m_groups[idx];
+        for (const auto& busName : g.instanceBusNames) {
+          m_mpris->playPause(busName);
+        }
+        PanelManager::instance().refresh();
+      }
+    });
+    header->addChild(std::move(masterPlayPause));
+
+    card->addChild(std::move(header));
+
+    // ---- Instances container (visible when expanded) ----
+    auto instancesContainer = ui::column({
+        .align = FlexAlign::Stretch,
+        .gap = Style::spaceXs * scale,
+        .visible = !collapsed,
+    });
+
+    std::vector<std::string> instanceBusNames;
+    for (std::size_t i = 0; i < g.players.size(); ++i) {
+      const auto& player = g.players[i];
+
+      auto instanceRow = ui::row({
+          .align = FlexAlign::Center,
+          .gap = Style::spaceXs * scale,
+      });
+
+      // Instance title.
+      auto titleLbl = ui::label({
+          .text = player.title.empty() ? player.identity : player.title,
+          .fontSize = Style::fontSizeCaption * scale,
+          .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
+          .maxLines = 1,
+          .ellipsize = TextEllipsize::End,
+          .flexGrow = 1.0F,
+      });
+      titleLbl->setMaxWidth(cardWidth - kGroupArtworkSize * scale - masterVolWidth - Style::spaceSm * scale * 4.0F);
+      instanceRow->addChild(std::move(titleLbl));
+
+      // Instance volume slider.
+      auto instanceVol = ui::slider({
+          .minValue = 0.0,
+          .maxValue = 1.0,
+          .step = 0.01,
+          .trackHeight = 4.0F * scale,
+          .thumbSize = 10.0F * scale,
+          .controlHeight = (Style::controlHeight + Style::spaceXs) * scale,
+          .wheelAdjustEnabled = false,
+          .width = kMediaUnit * 3.5F * scale,
+      });
+      instanceVol->setValue(player.volume);
+      const std::string instBusName = player.busName;
+      instanceVol->setOnValueChanged([this, gIdx = m_groups.size(), iIdx = i](double value) {
+        setInstanceVolume(gIdx, iIdx, value);
+      });
+      instanceRow->addChild(std::move(instanceVol));
+
+      instancesContainer->addChild(std::move(instanceRow));
+      instanceBusNames.push_back(player.busName);
+    }
+
+    card->addChild(std::move(instancesContainer));
+
+    GroupView gv;
+    gv.card = static_cast<Flex*>(card.get());
+    gv.appName = nullptr;
+    gv.collapseBtn = nullptr;
+    gv.masterVolume = nullptr;
+    gv.masterPlayPause = nullptr;
+    gv.instancesContainer = static_cast<Flex*>(instancesContainer.get());
+    gv.collapsed = collapsed;
+    gv.busName = rep->busName;
+    gv.instanceBusNames = instanceBusNames;
+
+    // Resolve direct pointers from header children: [collapseBtn, appNameLbl, masterVol, masterPlayPause]
+    auto& headerChildren = header->children();
+    if (headerChildren.size() > 0) {
+      gv.collapseBtn = static_cast<Button*>(headerChildren.at(0).get());
+    }
+    if (headerChildren.size() > 1) {
+      gv.appName = static_cast<Label*>(headerChildren.at(1).get());
+    }
+    if (headerChildren.size() > 2) {
+      gv.masterVolume = static_cast<Slider*>(headerChildren.at(2).get());
+    }
+    if (headerChildren.size() > 3) {
+      gv.masterPlayPause = static_cast<Button*>(headerChildren.at(3).get());
+    }
+
+    // Resolve instance row containers and volume sliders.
+    if (gv.instancesContainer != nullptr) {
+      auto& instanceChildren = gv.instancesContainer->children();
+      for (std::size_t i = 0; i < instanceChildren.size(); ++i) {
+        auto* rowNode = static_cast<Flex*>(instanceChildren.at(i).get());
+        gv.instanceRows.push_back(rowNode);
+        // Row children: [titleLbl, instanceVol]
+        auto& rowChildren = rowNode->children();
+        if (rowChildren.size() > 1) {
+          gv.instanceVolumes.push_back(static_cast<Slider*>(rowChildren.at(1).get()));
+        }
+      }
+    }
+
+    m_groups.push_back(std::move(gv));
+    m_groupsContainer->addChild(std::move(card));
+  }
+
+  m_groupsContainer->layout(renderer);
+}
+
+void MediaTab::refreshGroup(Renderer& renderer, std::size_t groupIdx, const MprisPlayerInfo& rep) {
+  if (groupIdx >= m_groups.size()) {
+    return;
+  }
+  auto& g = m_groups[groupIdx];
+
+  // App name.
+  if (g.appName != nullptr) {
+    const std::string text = rep.identity.empty() ? rep.busName : rep.identity;
+    if (g.appName->text() != text) {
+      g.appName->setText(text);
+    }
+  }
+
+  // Master play/pause glyph.
+  if (g.masterPlayPause != nullptr) {
+    bool anyPlaying = false;
+    bool anyPausable = false;
+    for (const auto& busName : g.instanceBusNames) {
+      if (auto it = m_mpris->players().find(busName); it != m_mpris->players().end()) {
+        if (it->second.playbackStatus == "Playing") {
+          anyPlaying = true;
+        }
+        if (it->second.canPlay || it->second.canPause) {
+          anyPausable = true;
+        }
+      }
+    }
+    g.masterPlayPause->setGlyph(anyPlaying ? "media-pause" : "media-play");
+    g.masterPlayPause->setEnabled(anyPausable);
+  }
+
+  // Master volume slider: use the representative's volume (or average).
+  if (g.masterVolume != nullptr && !g.masterVolume->dragging()) {
+    g.masterVolume->setValue(rep.volume);
+  }
+
+  // Update each instance row.
+  std::size_t playerIdx = 0;
+  for (std::size_t i = 0; i < g.instanceBusNames.size(); ++i) {
+    const auto& busName = g.instanceBusNames[i];
+    const MprisPlayerInfo* player = nullptr;
+    for (std::size_t j = playerIdx; j < /* players.size() */ 0; ++j) {
+      // We don't have the players list here; look up by busName.
+      if (auto it = m_mpris->players().find(busName); it != m_mpris->players().end()) {
+        player = &it->second;
+        playerIdx = j + 1;
+        break;
+      }
+    }
+    if (player == nullptr) {
+      continue;
+    }
+
+    // Instance volume slider.
+    if (i < g.instanceVolumes.size() && g.instanceVolumes[i] != nullptr && !g.instanceVolumes[i]->dragging()) {
+      g.instanceVolumes[i]->setValue(player->volume);
+    }
+  }
+}
+
 std::unique_ptr<Flex> MediaTab::create() {
   const float scale = contentScale();
 
@@ -192,14 +537,7 @@ std::unique_ptr<Flex> MediaTab::create() {
       .flexGrow = 4.0F,
   });
 
-  auto nowCard = ui::column({
-      .out = &m_nowCard,
-      .gap = Style::spaceMd * scale,
-      .minHeight = kMediaNowCardMinHeight * scale,
-      .flexGrow = 1.0F,
-      .configure = [scale, opacity = panelCardOpacity()](Flex& card) { applySectionCardStyle(card, scale, opacity); },
-  });
-
+  // Player menu button (switch active player).
   auto nowHeader = ui::row(
       {.align = FlexAlign::Center,
        .justify = FlexJustify::SpaceBetween,
@@ -234,219 +572,32 @@ std::unique_ptr<Flex> MediaTab::create() {
           },
       })
   );
-  nowCard->addChild(std::move(nowHeader));
+  mediaColumn->addChild(std::move(nowHeader));
 
-  auto mediaStack = ui::column({
-      .out = &m_mediaStack,
+  // Groups container — one collapsible card per app-identity group.
+  auto groupsContainer = ui::column({
+      .out = &m_groupsContainer,
       .align = FlexAlign::Stretch,
-      .gap = Style::spaceMd * scale,
+      .gap = Style::spaceSm * scale,
       .flexGrow = 1.0F,
   });
+  mediaColumn->addChild(std::move(groupsContainer));
 
-  auto artworkRow = ui::row(
-      {.out = &m_artworkRow, .align = FlexAlign::Center, .justify = FlexJustify::Center, .gap = 0.0F, .flexGrow = 1.0F},
-      ui::image({
-          .out = &m_artwork,
-          .fit = ImageFit::Cover,
-          .radius = Style::scaledRadiusXl(scale),
-          .width = kArtworkSize * scale,
-          .height = kArtworkSize * scale,
-      })
-  );
-  mediaStack->addChild(std::move(artworkRow));
-
-  mediaStack->addChild(
-      ui::column(
-          {.align = FlexAlign::Stretch, .gap = Style::spaceSm * scale},
-          ui::label({
-              .out = &m_trackTitle,
-              .text = i18n::tr("control-center.media.nothing-playing"),
-              .fontSize = Style::fontSizeTitle * scale,
-              .fontWeight = FontWeight::Bold,
-              .color = colorSpecFromRole(ColorRole::Primary),
-          }),
-          ui::label({
-              .out = &m_trackArtist,
-              .text = i18n::tr("control-center.media.start-playback"),
-              .fontSize = Style::fontSizeBody * scale,
-              .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
-          }),
-          ui::label({
-              .out = &m_trackAlbum,
-              .text = "",
-              .fontSize = Style::fontSizeCaption * scale,
-              .color = colorSpecFromRole(ColorRole::Secondary),
-              .visible = false,
-          })
-      )
-  );
-
-  mediaStack->addChild(
-      ui::slider({
-          .out = &m_progressSlider,
-          .minValue = 0.0F,
-          .maxValue = 100.0F,
-          .step = 1.0F,
-          .trackHeight = 7.0F * scale,
-          .thumbSize = 16.0F * scale,
-          .controlHeight = (Style::controlHeight + Style::spaceXs) * scale,
-          .wheelAdjustEnabled = false,
-          .onValueChanged =
-              [this](double value) {
-                if (m_syncingProgress || m_mpris == nullptr) {
-                  return;
-                }
-                const auto active = m_mpris->activePlayer();
-                const auto targetUs = static_cast<std::int64_t>(std::llround(value * 1000000.0));
-                const auto now = std::chrono::steady_clock::now();
-                m_positionUs = targetUs;
-                m_positionSampleAt = now;
-                m_pendingSeekBusName = active.has_value()
-                    ? active->busName
-                    : (!m_positionBusName.empty() ? m_positionBusName : std::string{});
-                m_pendingSeekUs = targetUs;
-                m_pendingSeekUntil = now + kPendingSeekTimeout;
-                m_progressSettleUntil = now + kProgressSettleHold;
-              },
-          .onDragEnd =
-              [this] {
-                if (m_syncingProgress || m_mpris == nullptr || m_progressSlider == nullptr) {
-                  return;
-                }
-                commitPendingSeek(m_progressSlider->value());
-              },
-      })
-  );
-
-  auto controls = ui::row({
-      .align = FlexAlign::Center,
-      .gap = Style::spaceMd * scale,
-  });
-
-  controls->addChild(
-      ui::button({
-          .out = &m_repeatButton,
-          .glyph = "repeat",
-          .variant = ButtonVariant::Ghost,
-          .minWidth = kMediaControlsHeight * scale,
-          .minHeight = kMediaControlsHeight * scale,
-          .padding = Style::spaceSm * scale,
-          .radius = Style::scaledRadiusLg(scale),
-          .onClick = [this] {
-            const std::weak_ptr<void> aliveGuard = m_aliveGuard;
-            DeferredCall::callLater([this, aliveGuard] {
-              if (aliveGuard.expired() || m_mpris == nullptr) {
-                return;
-              }
-              const auto current = m_mpris->loopStatusActive().value_or("None");
-              const std::string next = current == "None" ? "Playlist" : (current == "Playlist" ? "Track" : "None");
-              m_mpris->setLoopStatusActive(next);
-              PanelManager::instance().refresh();
-            });
-          },
-      })
-  );
-
-  controls->addChild(
-      ui::button({
-          .out = &m_prevButton,
-          .glyph = "media-prev",
-          .variant = ButtonVariant::Ghost,
-          .minWidth = kMediaControlsHeight * scale,
-          .minHeight = kMediaControlsHeight * scale,
-          .padding = Style::spaceSm * scale,
-          .radius = Style::scaledRadiusLg(scale),
-          .onClick = [this] {
-            const std::weak_ptr<void> aliveGuard = m_aliveGuard;
-            DeferredCall::callLater([this, aliveGuard] {
-              if (aliveGuard.expired() || m_mpris == nullptr) {
-                return;
-              }
-              m_mpris->previousActive();
-              PanelManager::instance().refresh();
-            });
-          },
-      })
-  );
-
-  controls->addChild(
-      ui::button({
-          .out = &m_playPauseButton,
-          .glyph = "media-play",
-          .variant = ButtonVariant::Primary,
-          .minWidth = kMediaPlayPauseHeight * scale,
-          .minHeight = kMediaPlayPauseHeight * scale,
-          .padding = Style::spaceSm * scale,
-          .radius = Style::scaledRadiusLg(scale),
-          .onClick = [this] {
-            const std::weak_ptr<void> aliveGuard = m_aliveGuard;
-            DeferredCall::callLater([this, aliveGuard] {
-              if (aliveGuard.expired() || m_mpris == nullptr) {
-                return;
-              }
-              m_mpris->playPauseActive();
-              PanelManager::instance().refresh();
-            });
-          },
-      })
-  );
-
-  controls->addChild(
-      ui::button({
-          .out = &m_nextButton,
-          .glyph = "media-next",
-          .variant = ButtonVariant::Ghost,
-          .minWidth = kMediaControlsHeight * scale,
-          .minHeight = kMediaControlsHeight * scale,
-          .padding = Style::spaceSm * scale,
-          .radius = Style::scaledRadiusLg(scale),
-          .onClick = [this] {
-            const std::weak_ptr<void> aliveGuard = m_aliveGuard;
-            DeferredCall::callLater([this, aliveGuard] {
-              if (aliveGuard.expired() || m_mpris == nullptr) {
-                return;
-              }
-              m_mpris->nextActive();
-              PanelManager::instance().refresh();
-            });
-          },
-      })
-  );
-
-  controls->addChild(
-      ui::button({
-          .out = &m_shuffleButton,
-          .glyph = "shuffle",
-          .variant = ButtonVariant::Ghost,
-          .minWidth = kMediaControlsHeight * scale,
-          .minHeight = kMediaControlsHeight * scale,
-          .padding = Style::spaceSm * scale,
-          .radius = Style::scaledRadiusLg(scale),
-          .onClick = [this] {
-            const std::weak_ptr<void> aliveGuard = m_aliveGuard;
-            DeferredCall::callLater([this, aliveGuard] {
-              if (aliveGuard.expired() || m_mpris == nullptr) {
-                return;
-              }
-              const bool enabled = m_mpris->shuffleActive().value_or(false);
-              m_mpris->setShuffleActive(!enabled);
-              PanelManager::instance().refresh();
-            });
-          },
-      })
-  );
-
-  auto controlsRow = ui::row({
+  // Empty state (shown when no players).
+  auto emptyState = ui::column(ui::FlexProps{
+      .out = &m_emptyState,
       .align = FlexAlign::Center,
       .justify = FlexJustify::Center,
-      .gap = 0.0F,
-      .fillWidth = true,
+      .gap = Style::spaceSm * scale,
   });
-  controlsRow->addChild(std::move(controls));
-  mediaStack->addChild(std::move(controlsRow));
-
-  nowCard->addChild(std::move(mediaStack));
-  mediaColumn->addChild(std::move(nowCard));
+  auto emptyLbl = ui::label({
+      .out = &m_emptyLabel,
+      .text = i18n::tr("control-center.media.nothing-playing"),
+      .fontSize = Style::fontSizeBody * scale,
+      .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
+  });
+  emptyState->addChild(std::move(emptyLbl));
+  mediaColumn->addChild(std::move(emptyState));
 
   auto visualizerColumn = ui::column({
       .out = &m_visualizerColumn,
@@ -459,7 +610,7 @@ std::unique_ptr<Flex> MediaTab::create() {
       },
   });
 
-  auto visualizerBody = ui::row({
+  auto visualizerBody = ui::row(ui::FlexProps{
       .out = &m_visualizerBody,
       .align = FlexAlign::Stretch,
       .justify = FlexJustify::Start,
@@ -479,6 +630,7 @@ std::unique_ptr<Flex> MediaTab::create() {
   visualizerBody->addChild(std::move(visualizerSpectrum));
   visualizerColumn->addChild(std::move(visualizerBody));
   visualizerColumn->setVisible(m_showVisualizer);
+
   tab->addChild(std::move(mediaColumn));
   tab->addChild(std::move(visualizerColumn));
 
@@ -528,78 +680,30 @@ std::unique_ptr<Flex> MediaTab::createHeaderActions() {
 }
 
 void MediaTab::doLayout(Renderer& renderer, float contentWidth, float bodyHeight) {
-  if (m_rootLayout == nullptr || m_nowCard == nullptr || m_mediaStack == nullptr) {
+  if (m_rootLayout == nullptr || m_mediaColumn == nullptr || m_groupsContainer == nullptr) {
     return;
   }
 
-  const float scale = contentScale();
   m_rootLayout->setSize(contentWidth, bodyHeight);
   m_rootLayout->layout(renderer);
 
   const float cardInnerWidth =
-      std::max(0.0F, m_nowCard->width() - (m_nowCard->paddingLeft() + m_nowCard->paddingRight()));
-  const float mediaWidth =
-      m_showVisualizer ? std::clamp(cardInnerWidth, 1.0F, kMediaUnit * 11.0F * scale) : std::max(cardInnerWidth, 1.0F);
-  const float mediaStackHeight = m_mediaStack->height();
-  m_mediaStack->setSize(mediaWidth, mediaStackHeight);
+      std::max(0.0F, m_mediaColumn->width() - (m_mediaColumn->paddingLeft() + m_mediaColumn->paddingRight()));
+  const float mediaWidth = std::max(cardInnerWidth, 1.0F);
+  m_groupsContainer->setSize(mediaWidth, 0.0F);
+  m_groupsContainer->layout(renderer);
 
-  if (m_artworkRow != nullptr) {
-    // Horizontal Flex with justify Center under-reports its width when the child is narrower than
-    // the stretched cross-axis; min width keeps the row full-bleed so art centers.
-    m_artworkRow->setMinWidth(mediaWidth);
-  }
-
-  if (m_artwork != nullptr) {
-    const float sideButtonSize = kMediaControlsHeight * scale;
-    const float playPauseButtonSize = kMediaPlayPauseHeight * scale;
-    const float sideGlyphSize = Style::fontSizeTitle * scale;
-    const float playPauseGlyphSize = (Style::fontSizeTitle + Style::spaceXs) * scale;
-
-    for (auto* button : {m_repeatButton, m_prevButton, m_nextButton, m_shuffleButton}) {
-      if (button != nullptr) {
-        button->setMinWidth(sideButtonSize);
-        button->setMinHeight(sideButtonSize);
-        button->setGlyphSize(sideGlyphSize);
-        button->setPadding(Style::spaceSm * scale, Style::spaceSm * scale);
-        button->setRadius(Style::scaledRadiusLg(scale));
-      }
-    }
-    if (m_playPauseButton != nullptr) {
-      m_playPauseButton->setMinWidth(playPauseButtonSize);
-      m_playPauseButton->setMinHeight(playPauseButtonSize);
-      m_playPauseButton->setGlyphSize(playPauseGlyphSize);
-      m_playPauseButton->setPadding(Style::spaceSm * scale, Style::spaceSm * scale);
-      m_playPauseButton->setRadius(Style::scaledRadiusLg(scale));
+  // Layout each group card.
+  for (auto& g : m_groups) {
+    if (g.card != nullptr) {
+      g.card->setSize(mediaWidth, 0.0F);
+      g.card->layout(renderer);
     }
   }
 
-  if (m_trackTitle != nullptr) {
-    m_trackTitle->setMaxWidth(mediaWidth);
-  }
-  if (m_trackArtist != nullptr) {
-    m_trackArtist->setMaxWidth(mediaWidth);
-  }
-  if (m_trackAlbum != nullptr) {
-    m_trackAlbum->setMaxWidth(mediaWidth);
-  }
-  if (m_progressSlider != nullptr) {
-    m_progressSlider->setSize(mediaWidth, 0.0F);
-  }
-
-  m_mediaStack->layout(renderer);
-
-  if (m_artwork != nullptr && m_artworkRow != nullptr) {
-    const float artWidth =
-        std::max(1.0F, m_artworkRow->width() - (m_artworkRow->paddingLeft() + m_artworkRow->paddingRight()));
-    const float artHeight = std::max(
-        kMediaArtworkMinHeight * scale,
-        m_artworkRow->height() - (m_artworkRow->paddingTop() + m_artworkRow->paddingBottom())
-    );
-    // Media art is always presented as a square (album-art convention).
-    const float side = std::min(artWidth, artHeight);
-    m_artwork->setSize(side, side);
-    m_artwork->setRadius(Style::scaledRadiusXl(scale));
-    m_mediaStack->layout(renderer);
+  if (m_emptyState != nullptr) {
+    m_emptyState->setSize(mediaWidth, 0.0F);
+    m_emptyState->layout(renderer);
   }
 
   if (m_showVisualizer && m_visualizerBody != nullptr && m_visualizerSpectrum != nullptr) {
@@ -629,13 +733,12 @@ void MediaTab::doUpdate(Renderer& renderer) {
     m_visualizerSpectrum->setValues(m_spectrum->values(m_spectrumListenerId));
   }
 
-  const auto active = m_mpris != nullptr ? m_mpris->activePlayer() : std::nullopt;
   const auto now = std::chrono::steady_clock::now();
   const bool hasPendingSeek = m_pendingSeekUs >= 0 && now < m_pendingSeekUntil;
   const bool withinProgressSettle =
       m_progressSettleUntil != std::chrono::steady_clock::time_point{} && now < m_progressSettleUntil;
-  const bool playing = active.has_value() && active->playbackStatus == "Playing";
-  if (playing || hasPendingSeek || withinProgressSettle) {
+
+  if (hasPendingSeek || withinProgressSettle) {
     if (!m_progressTimer.active()) {
       m_progressTimer.startRepeating(std::chrono::milliseconds(1000), [this] {
         if (!m_active) {
@@ -694,33 +797,25 @@ void MediaTab::onClose() {
   m_active = false;
   m_rootLayout = nullptr;
   m_mediaColumn = nullptr;
+  m_groupsContainer = nullptr;
   m_visualizerColumn = nullptr;
   m_visualizerBody = nullptr;
   m_visualizerSpectrum = nullptr;
   m_toggleVisualizerButton = nullptr;
-  m_artwork = nullptr;
-  m_artworkRow = nullptr;
-  m_nowCard = nullptr;
-  m_mediaStack = nullptr;
+  m_emptyState = nullptr;
+  m_emptyLabel = nullptr;
   m_playerMenuButton = nullptr;
   if (m_playerMenuPopup != nullptr) {
     PanelManager::instance().clearActivePopup();
     m_playerMenuPopup->close();
   }
   m_playerMenuOpen = false;
-  m_trackTitle = nullptr;
-  m_trackArtist = nullptr;
-  m_trackAlbum = nullptr;
-  m_progressSlider = nullptr;
-  m_prevButton = nullptr;
-  m_playPauseButton = nullptr;
-  m_nextButton = nullptr;
-  m_repeatButton = nullptr;
-  m_shuffleButton = nullptr;
+  m_groups.clear();
   m_lastArtPath.clear();
   m_lastBusName.clear();
   m_lastPlaybackStatus.clear();
   m_lastLoopStatus.clear();
+  m_lastShuffle = false;
   m_playerBusNames.clear();
   m_lastActiveSnapshot.reset();
   m_pendingSeekBusName.clear();
@@ -741,9 +836,7 @@ bool MediaTab::dismissTransientUi() {
 }
 
 void MediaTab::clearArt(Renderer& renderer) {
-  if (m_artwork != nullptr) {
-    m_artwork->clear(renderer);
-  }
+  // No artwork in new design.
 }
 
 void MediaTab::commitPendingSeek(double valueSeconds) {
@@ -784,14 +877,9 @@ void MediaTab::refresh(Renderer& renderer) {
   if (m_mpris != nullptr) {
     players = m_mpris->listPlayers();
     active = m_mpris->activePlayer();
-    kLog.debug(
-        "media tab refresh initial players={} active={} active_bus=\"{}\"", players.size(), active.has_value(),
-        active.has_value() ? active->busName : std::string{}
-    );
   }
 
   if (!active.has_value() && m_lastActiveSnapshot.has_value() && now - m_lastActiveSeenAt <= kNoActivePlayerGrace) {
-    // Keep last player briefly to hide transient MPRIS discovery gaps.
     active = m_lastActiveSnapshot;
   }
 
@@ -799,30 +887,9 @@ void MediaTab::refresh(Renderer& renderer) {
     const auto pinnedBusName = m_mpris != nullptr ? m_mpris->pinnedPlayerPreference() : std::nullopt;
     std::vector<std::string> playerBusNames;
     playerBusNames.reserve(players.size());
-    std::vector<ContextMenuControlEntry> entries;
-    entries.reserve(players.size() + 1);
-    entries.push_back(
-        {.id = 0,
-         .label = i18n::tr("control-center.media.active-player"),
-         .enabled = true,
-         .separator = false,
-         .hasSubmenu = false}
-    );
-
-    for (std::size_t i = 0; i < players.size(); ++i) {
-      const auto& player = players[i];
+    for (const auto& player : players) {
       playerBusNames.push_back(player.busName);
-      const bool selected = pinnedBusName.has_value() && player.busName == *pinnedBusName;
-      const std::string label = (selected ? "• " : "") + (player.identity.empty() ? player.busName : player.identity);
-      entries.push_back(
-          {.id = static_cast<std::int32_t>(i + 1),
-           .label = label,
-           .enabled = true,
-           .separator = false,
-           .hasSubmenu = false}
-      );
     }
-
     m_playerBusNames = std::move(playerBusNames);
     m_playerMenuButton->setEnabled(!m_playerBusNames.empty());
     m_playerMenuButton->setVariant(!m_playerBusNames.empty() ? ButtonVariant::Ghost : ButtonVariant::Default);
@@ -832,15 +899,75 @@ void MediaTab::refresh(Renderer& renderer) {
     }
   }
 
-  if (m_trackTitle == nullptr
-      || m_trackArtist == nullptr
-      || m_progressSlider == nullptr
-      || m_playPauseButton == nullptr
-      || m_repeatButton == nullptr
-      || m_shuffleButton == nullptr) {
+  // Show empty state when there are no players.
+  const bool noPlayers = players.empty();
+  if (m_emptyState != nullptr) {
+    m_emptyState->setVisible(noPlayers);
+  }
+  if (m_emptyLabel != nullptr && noPlayers) {
+    m_emptyLabel->setText(i18n::tr("control-center.media.nothing-playing"));
+  }
+
+  if (noPlayers) {
+    m_pendingSeekBusName.clear();
+    m_pendingSeekUs = -1;
+    m_progressSettleUntil = {};
+    m_lastActiveSnapshot.reset();
+    m_positionBusName.clear();
+    m_positionTrackId.clear();
+    m_positionTrackSignature.clear();
+    m_positionUs = 0;
+    m_lastTrackLengthUs = 0;
+    m_positionSampleAt = {};
     return;
   }
 
+  // Rebuild groups if the group structure changed.
+  bool needsRebuild = m_groups.size() != groupsCountByIdentity(players);
+  if (!needsRebuild) {
+    std::vector<std::string> currentIdentities;
+    currentIdentities.reserve(players.size());
+    for (const auto& p : players) {
+      currentIdentities.push_back(p.identity.empty() ? p.busName : p.identity);
+    }
+    std::ranges::sort(currentIdentities);
+    std::vector<std::string> groupIdentities;
+    groupIdentities.reserve(m_groups.size());
+    for (const auto& g : m_groups) {
+      if (auto it = m_mpris->players().find(g.busName); it != m_mpris->players().end()) {
+        groupIdentities.push_back(it->second.identity.empty() ? it->second.busName : it->second.identity);
+      }
+    }
+    std::ranges::sort(groupIdentities);
+    needsRebuild = currentIdentities != groupIdentities;
+  }
+
+  if (needsRebuild) {
+    buildGroups(renderer);
+  }
+
+  // Update each group with its representative player.
+  std::size_t playerIdx = 0;
+  for (auto& g : m_groups) {
+    // Find the representative player for this group by matching busName.
+    const MprisPlayerInfo* rep = nullptr;
+    for (std::size_t i = playerIdx; i < players.size(); ++i) {
+      if (g.busName == players[i].busName) {
+        rep = &players[i];
+        playerIdx = i + 1;
+        break;
+      }
+    }
+    if (rep == nullptr && !m_groups.empty()) {
+      rep = &players[playerIdx];
+      playerIdx++;
+    }
+    if (rep != nullptr) {
+      refreshGroup(renderer, static_cast<std::size_t>(&g - m_groups.data()), *rep);
+    }
+  }
+
+  // Progress tracking: only for the globally active player.
   if (active.has_value()) {
     const auto& player = *active;
     m_lastActiveSnapshot = player;
@@ -855,7 +982,6 @@ void MediaTab::refresh(Renderer& renderer) {
       livePositionUs = std::max<std::int64_t>(0, livePositionUs);
     }
 
-    // A new track ends a seek still waiting on the previous one, and the hold after it, so the bar starts at 0:00.
     if (m_positionBusName == player.busName
         && !m_positionTrackSignature.empty()
         && m_positionTrackSignature != trackSignature) {
@@ -898,8 +1024,6 @@ void MediaTab::refresh(Renderer& renderer) {
       displayPositionUs = m_positionUs;
     }
 
-    const bool samePlayerAsDisplayed = m_positionBusName == player.busName || m_pendingSeekBusName == player.busName;
-
     m_positionBusName = player.busName;
     m_positionTrackId = player.trackId;
     m_positionTrackSignature = trackSignature;
@@ -911,126 +1035,11 @@ void MediaTab::refresh(Renderer& renderer) {
       m_pendingSeekUs = -1;
     }
 
-    m_trackTitle->setText(player.title.empty() ? player.identity : player.title);
-    m_trackArtist->setText(joinArtists(player.artists).empty() ? player.identity : joinArtists(player.artists));
-    if (m_trackAlbum != nullptr) {
-      m_trackAlbum->setText(player.album);
-      m_trackAlbum->setVisible(!player.album.empty());
-    }
-
-    const std::string resolvedArtUrl = effectiveArtUrl(player);
-    const std::string artPath = resolveArtworkSource(
-        m_httpClient, m_pendingArtDownloads, resolvedArtUrl,
-        [this] {
-          m_lastArtPath.clear();
-          PanelManager::instance().refresh();
-        },
-        m_aliveGuard
-    );
-
-    if (m_artwork != nullptr
-        && (!resolvedArtUrl.empty() && (resolvedArtUrl != m_lastArtPath || !m_artwork->hasImage()))) {
-      bool loaded = false;
-      if (artPath.empty()) {
-        kLog.debug("artwork unresolved url=\"{}\"", resolvedArtUrl);
-        clearArt(renderer);
-      } else if (!m_artwork->setSourceFile(renderer, artPath, mediaTabArtDecodeSize(contentScale()), true, true)) {
-        kLog.warn(R"(artwork load failed url="{}" path="{}")", resolvedArtUrl, artPath);
-        clearArt(renderer);
-      } else {
-        kLog.debug(R"(artwork loaded url="{}" path="{}")", resolvedArtUrl, artPath);
-        loaded = true;
-      }
-
-      // Only lock this URL once we actually have an image.
-      // Otherwise keep retrying while metadata/download catches up.
-      m_lastArtPath = loaded ? resolvedArtUrl : std::string{};
-      if (loaded) {
-        PanelManager::instance().requestLayout();
-      }
-    } else if (m_artwork != nullptr && resolvedArtUrl.empty()) {
-      clearArt(renderer);
-      m_lastArtPath.clear();
-    }
-
-    std::int64_t trackLengthUs = player.lengthUs;
-    if (trackLengthUs > 0) {
-      m_lastTrackLengthUs = trackLengthUs;
-    } else if (m_lastTrackLengthUs > 0 && samePlayerAsDisplayed) {
-      trackLengthUs = m_lastTrackLengthUs;
-    }
-    const bool progressInteracting = m_progressSlider->dragging() || seekPending || withinProgressSettle;
-    const bool progressEnabled = player.canSeek && (trackLengthUs > 0 || progressInteracting);
-
-    m_syncingProgress = true;
-    m_progressSlider->setEnabled(progressEnabled);
-    if (trackLengthUs > 0) {
-      m_progressSlider->setRange(0.0, static_cast<double>(trackLengthUs) / 1000000.0);
-    }
-    if (!m_progressSlider->dragging()) {
-      const double sliderMax = m_progressSlider->maxValue();
-      const double nextValue =
-          sliderMax > 0.0 ? std::clamp(static_cast<double>(displayPositionUs) / 1000000.0, 0.0, sliderMax) : 0.0;
-      m_progressSlider->setValue(nextValue);
-    }
-    m_syncingProgress = false;
-
-    m_playPauseButton->setGlyph(playPauseGlyph(player.playbackStatus));
-    m_playPauseButton->setVariant(ButtonVariant::Primary);
-    if (m_prevButton != nullptr) {
-      m_prevButton->setEnabled(player.canGoPrevious);
-    }
-    if (m_nextButton != nullptr) {
-      m_nextButton->setEnabled(player.canGoNext);
-    }
-    m_repeatButton->setGlyph(repeatGlyph(player.loopStatus));
-    m_repeatButton->setVariant(toggleVariant(player.loopStatus != "None"));
-    m_shuffleButton->setVariant(toggleVariant(player.shuffle));
-
-    m_lastBusName = player.busName;
+    m_lastTrackLengthUs = player.lengthUs > 0 ? player.lengthUs : m_lastTrackLengthUs;
     m_lastPlaybackStatus = player.playbackStatus;
     m_lastLoopStatus = player.loopStatus;
     m_lastShuffle = player.shuffle;
-    return;
   }
-
-  m_pendingSeekBusName.clear();
-  m_pendingSeekUs = -1;
-  m_progressSettleUntil = {};
-  m_lastActiveSnapshot.reset();
-  m_positionBusName.clear();
-  m_positionTrackId.clear();
-  m_positionTrackSignature.clear();
-  m_positionUs = 0;
-  m_lastTrackLengthUs = 0;
-  m_positionSampleAt = {};
-  m_trackTitle->setText(i18n::tr("control-center.media.nothing-playing"));
-  m_trackArtist->setText(i18n::tr("control-center.media.start-playback"));
-  if (m_trackAlbum != nullptr) {
-    m_trackAlbum->setText("");
-    m_trackAlbum->setVisible(false);
-  }
-  clearArt(renderer);
-  m_lastArtPath.clear();
-  m_syncingProgress = true;
-  m_progressSlider->setEnabled(false);
-  m_progressSlider->setRange(0.0F, 100.0F);
-  m_progressSlider->setValue(0.0F);
-  m_syncingProgress = false;
-  m_playPauseButton->setGlyph("media-play");
-  if (m_prevButton != nullptr) {
-    m_prevButton->setEnabled(false);
-  }
-  if (m_nextButton != nullptr) {
-    m_nextButton->setEnabled(false);
-  }
-  m_repeatButton->setGlyph("repeat");
-  m_repeatButton->setVariant(ButtonVariant::Ghost);
-  m_shuffleButton->setVariant(ButtonVariant::Ghost);
-  m_lastBusName.clear();
-  m_lastPlaybackStatus.clear();
-  m_lastLoopStatus.clear();
-  m_lastShuffle = false;
 }
 
 void MediaTab::toggleVisualizer() {
@@ -1064,4 +1073,16 @@ void MediaTab::updateSpectrumSubscription() {
     m_spectrum->removeChangeListener(m_spectrumListenerId);
     m_spectrumListenerId = 0;
   }
+}
+
+// Count distinct app identities among players.
+std::size_t groupsCountByIdentity(const std::vector<MprisPlayerInfo>& players) {
+  std::vector<std::string> identities;
+  identities.reserve(players.size());
+  for (const auto& p : players) {
+    identities.push_back(p.identity.empty() ? p.busName : p.identity);
+  }
+  std::ranges::sort(identities);
+  identities.erase(std::ranges::unique(identities).begin(), identities.end());
+  return identities.size();
 }

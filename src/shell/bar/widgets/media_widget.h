@@ -8,15 +8,18 @@
 #include <optional>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
+class Button;
+class Flex;
+class Glyph;
+class HttpClient;
 class Image;
 class InputArea;
-class HttpClient;
-class Glyph;
 class Label;
 class MprisService;
-class Renderer;
 class ProgressBar;
+class Slider;
 struct MprisPlayerInfo;
 struct wl_output;
 
@@ -56,14 +59,18 @@ private:
   void doLayout(Renderer& renderer, float containerWidth, float containerHeight) override;
   void doUpdate(Renderer& renderer) override;
   void applyTitleScrollMode(bool titleVisible);
-  void syncState(Renderer& renderer, const std::optional<MprisPlayerInfo>& active);
   void syncWidgetVisibility(bool showWidget);
-  // Applies playback position to the fill and arms the update timer. Update-phase only: it decides
-  // eligibility itself instead of reading the visibility that doLayout() applies afterwards.
   void syncProgress(const std::optional<MprisPlayerInfo>& active);
   bool progressFillEligible(const std::optional<MprisPlayerInfo>& active) const noexcept;
   std::optional<MprisPlayerInfo> activePlayer() const;
   static std::string buildDisplayText(const MprisPlayerInfo& player, bool hideArtist, bool artistFirst);
+
+  // Group building / toggling.
+  void buildGroups(Renderer& renderer);
+  void toggleGroup(std::size_t groupIdx);
+  void setGroupVolume(std::size_t groupIdx, double volume);
+  void setInstanceVolume(std::size_t groupIdx, std::size_t instanceIdx, double volume);
+  void refreshGroup(Renderer& renderer, std::size_t groupIdx, const MprisPlayerInfo& rep);
 
   MprisService* m_mpris = nullptr;
   HttpClient* m_httpClient = nullptr;
@@ -80,7 +87,6 @@ private:
   bool m_artistFirst = false;
   bool m_showProgress = false;
   GlyphPosition m_glyphPosition = GlyphPosition::Before;
-  // Cached from the last doLayout(); the update phase has no container extents of its own.
   bool m_isVertical = false;
   bool m_progressFillVisible = false;
   float m_artRotation = 0.0F;
@@ -89,6 +95,24 @@ private:
   Glyph* m_emptyGlyph = nullptr;
   Label* m_label = nullptr;
   ProgressBar* m_progressBar = nullptr;
+
+  // Collapsible groups.
+  Flex* m_groupsContainer = nullptr;
+  struct GroupView {
+    Flex* card = nullptr;
+    Flex* header = nullptr;
+    Button* collapseBtn = nullptr;
+    Label* appName = nullptr;
+    Slider* masterVolume = nullptr;
+    Button* masterPlayPause = nullptr;
+    Flex* instancesContainer = nullptr;
+    std::vector<Flex*> instanceRows;
+    std::vector<Slider*> instanceVolumes;
+    std::vector<std::string> instanceBusNames;
+    bool collapsed = true;
+    std::string busName;
+  };
+  std::vector<GroupView> m_groups;
 
   std::string m_lastText;
   std::string m_lastArtUrl;

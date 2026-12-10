@@ -25,6 +25,7 @@
 #include "shell/bar/widget.h"
 #include "shell/bar/widget_gesture_defaults.h"
 #include "shell/bar/widgets/plugin_widget.h"
+#include "shell/bar/widgets/launcher_widget.h"
 #include "shell/bar/widgets/taskbar_widget.h"
 #include "shell/bar/widgets/tray_widget.h"
 #include "dbus/upower/upower_service.h"
@@ -2906,6 +2907,19 @@ void Bar::createInstance(const WaylandOutput& output, std::size_t barIndex, cons
     tickWidgets(inst->startWidgets, deltaMs);
     tickWidgets(inst->centerWidgets, deltaMs);
     tickWidgets(inst->endWidgets, deltaMs);
+    const bool launcherOpen = PanelManager::instance().isOpenPanel("launcher");
+    auto updateLauncherActive = [&launcherOpen](std::vector<std::unique_ptr<Widget>>& widgets) {
+      for (auto& widget : widgets) {
+        if (widget->configName() == "launcher") {
+          if (auto* launcher = dynamic_cast<LauncherWidget*>(widget.get())) {
+            launcher->setActive(launcherOpen);
+          }
+        }
+      }
+    };
+    updateLauncherActive(inst->startWidgets);
+    updateLauncherActive(inst->centerWidgets);
+    updateLauncherActive(inst->endWidgets);
   });
 
   instance->surface->setAnimationManager(&instance->animations);
@@ -4354,6 +4368,7 @@ std::string shellQuote(const std::string& s) {
 // Mirrors the ClipboardListRow / ClipboardListAdapter pattern from clipboard_panel.cpp.
 // ---------------------------------------------------------------------------
 constexpr float kNotesRowHeight = 36.0F; // Compact row height (single line inside pill)
+constexpr float kNotesDateGap = 2.0F; // tiny padding between note content and its date
 constexpr float kNotesCardWidth = 952.0F;
 constexpr float kNotesCardHeight = 36.0F;
 constexpr float kNotesIconSize = 12.0F; // Lead note glyph size (smaller)
@@ -4677,12 +4692,13 @@ private:
       m_title->setPosition(textX0, titleY);
     }
 
-    // Date meta: bottom-anchored inside the pill so it never overflows.
+    // Date meta: bottom-anchored inside the pill with a tiny gap above it so it never
+    // touches the note content.
     if (m_metaLabel != nullptr) {
       m_metaLabel->setMaxWidth(maxTextW);
       m_metaLabel->measure(renderer);
       const float metaH = m_metaLabel->height();
-      const float metaY = rowH - metaH - Style::spaceXs;
+      const float metaY = rowH - metaH - Style::spaceXs + kNotesDateGap;
       m_metaLabel->setPosition(textX0, metaY);
     }
 
@@ -5300,6 +5316,10 @@ void Bar::layoutNotchDashboard(BarInstance& instance, Renderer& renderer, float 
       d.btSettingsBtn->layout(renderer);
     }
   }
+  // Search tab: lay out search results content so app cards have non-zero bounds.
+  if (instance.notchActiveTab == 7 && d.searchResultsList != nullptr) {
+    d.searchResultsList->layout(renderer);
+  }
   // Scan button hit box: lives in the Sound tab (tab 8) but must be clickable
   // regardless of which tab is active.
   if (d.btScanArea != nullptr) {
@@ -5349,16 +5369,23 @@ void Bar::layoutNotchDashboard(BarInstance& instance, Renderer& renderer, float 
   }
 }
 
-// Bluetooth device-type -> Noctalia/Tabler glyph name, falling back to "bluetooth".
+// Bluetooth device-type -> Noctalia/Tabler glyph name, matching base Noctalia's glyphFor().
 inline const char* btDeviceGlyph(BluetoothDeviceKind kind) {
   switch (kind) {
-    case BluetoothDeviceKind::Mouse:      return "mouse";
-    case BluetoothDeviceKind::Keyboard:   return "keyboard";
-    case BluetoothDeviceKind::Headphones: return "headphones";
-    case BluetoothDeviceKind::Earbuds:    return "earbuds";
-    case BluetoothDeviceKind::Speaker:    return "volume";
-    case BluetoothDeviceKind::Microphone: return "microphone";
-    default:                              return "bluetooth";
+    case BluetoothDeviceKind::Headset:     return "bluetooth-device-headset";
+    case BluetoothDeviceKind::Headphones:  return "bluetooth-device-headphones";
+    case BluetoothDeviceKind::Earbuds:     return "bluetooth-device-earbuds";
+    case BluetoothDeviceKind::Speaker:     return "bluetooth-device-speaker";
+    case BluetoothDeviceKind::Microphone:  return "bluetooth-device-microphone";
+    case BluetoothDeviceKind::Mouse:       return "bluetooth-device-mouse";
+    case BluetoothDeviceKind::Keyboard:    return "bluetooth-device-keyboard";
+    case BluetoothDeviceKind::Phone:       return "bluetooth-device-phone";
+    case BluetoothDeviceKind::Computer:    return "device-laptop";
+    case BluetoothDeviceKind::Gamepad:     return "bluetooth-device-gamepad";
+    case BluetoothDeviceKind::Watch:       return "bluetooth-device-watch";
+    case BluetoothDeviceKind::Tv:          return "bluetooth-device-tv";
+    case BluetoothDeviceKind::Unknown:
+    default:                               return "bluetooth-device-generic";
   }
 }
 
@@ -6271,7 +6298,7 @@ void Bar::updateNotchContent(BarInstance& instance) {
     }
   }
 
-  // Tab 8 — Per-application audio cards (uniform single-row 44px cards).
+  // Tab 8 — Collapsed-by-default application groups for audio streams.
   if (activeTab == 8 && m_audio != nullptr && d.soundStreamList != nullptr) {
     Renderer& renderer = instance.surface->renderTarget().renderer();
     const auto& playbackStreams = m_audio->state().programOutputs;
@@ -6298,11 +6325,34 @@ void Bar::updateNotchContent(BarInstance& instance) {
       return na < nb;
     });
 
-    // Change hash covering all streams.
+    // Change hash covering all streams (structure-only; volume changes are applied
+    // to existing sliders without rebuilding).
     std::string newHash;
     for (const auto& e : allStreams) {
       newHash += std::string(e.isRecording ? "R" : "P") + ":" + e.node->name + "|" + std::to_string(e.node->id)
-                 + ":" + std::to_string(e.node->volume) + ":" + (e.node->muted ? "1" : "0") + ";";
+                 + ":" + (e.node->muted ? "1" : "0") + ";";
+    }
+
+    // Group streams by application name (needed for both rebuild and refresh).
+    struct AppGroup {
+      std::string name;
+      std::vector<std::size_t> streamIndices;
+    };
+    std::vector<AppGroup> appGroups;
+    for (std::size_t i = 0; i < allStreams.size(); ++i) {
+      const auto& e = allStreams[i];
+      const std::string& appName = e.node->applicationName.empty() ? e.node->name : e.node->applicationName;
+      bool found = false;
+      for (auto& g : appGroups) {
+        if (g.name == appName) {
+          g.streamIndices.push_back(i);
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        appGroups.push_back({appName, {i}});
+      }
     }
 
     if (newHash != d.soundStreamSnapshotHash) {
@@ -6310,6 +6360,13 @@ void Bar::updateNotchContent(BarInstance& instance) {
       bool anyDragging = false;
       for (auto* slider : d.soundStreamSliders) {
         if (slider != nullptr && slider->dragging()) {
+          anyDragging = true;
+          break;
+        }
+      }
+      // Also check group master sliders.
+      for (auto& g : d.soundGroups) {
+        if (g.masterSlider != nullptr && g.masterSlider->dragging()) {
           anyDragging = true;
           break;
         }
@@ -6324,11 +6381,21 @@ void Bar::updateNotchContent(BarInstance& instance) {
         d.soundEmptyLabel->setVisible(allStreams.empty());
       }
 
-      // Clear old rows (children owned by the cards go away with them).
+      // Clear old rows.
       for (auto* row : d.soundStreamRows) {
         d.soundStreamList->removeChild(row);
       }
       d.soundStreamRows.clear();
+      d.soundStreamSliders.clear();
+
+      // Save collapsed states by rep busName before clearing groups.
+      std::unordered_map<std::string, bool> savedCollapsed;
+      for (const auto& g : d.soundGroups) {
+        if (!g.busName.empty()) {
+          savedCollapsed[g.busName] = g.collapsed;
+        }
+      }
+      d.soundGroups.clear();
 
       const float rowY0 = 0.0F;
       const float rowH = 42.0F;
@@ -6339,130 +6406,424 @@ void Bar::updateNotchContent(BarInstance& instance) {
 
       d.soundStreamSliders.clear();
 
-      int visibleStart = d.soundStreamScrollIndex;
-      int visibleEnd = std::min(static_cast<int>(allStreams.size()), visibleStart + maxVisible);
+      int groupCursor = 0;
 
       if (allStreams.empty()) {
         // d.soundEmptyLabel handles the empty state (positioned in build).
       } else {
-        for (int i = visibleStart; i < visibleEnd; ++i) {
-          const auto& e = allStreams[static_cast<std::size_t>(i)];
-          const float absY = rowY0 + static_cast<float>(i - visibleStart) * rowStride - d.soundAppsScrollY;
-          const bool isRec = e.isRecording;
-          const AudioNode& s = *e.node;
+        for (std::size_t gi = 0; gi < appGroups.size(); ++gi) {
+          const auto& ag = appGroups[gi];
+          const bool isSingle = ag.streamIndices.size() == 1;
+          const float absY = rowY0 + static_cast<float>(groupCursor) * rowStride - d.soundAppsScrollY;
 
-          auto card = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x141416)},
-                               .border = ColorSpec{.fixed = rgbHex(0x2B2B2F)}, .borderWidth = 1.0F,
-                               .radius = 10.0F, .width = rowW, .height = rowH});
-          card->setPosition(rowX, absY);
-          auto* cardPtr = static_cast<Box*>(d.soundStreamList->addChild(std::move(card)));
-          d.soundStreamRows.push_back(cardPtr);
+          const AudioNode* rep = allStreams[ag.streamIndices.front()].node;
 
-          // Real app icon: resolve via PipeWire icon name, then DesktopEntries .desktop
-          // icon lookup via IconTheme, falling back to the generic "apps" glyph.
-          std::string iconPath;
-          if (!s.iconName.empty()) {
-            iconPath = instance.iconResolver.resolve(s.iconName, 24);
-          }
-          if (iconPath.empty()) {
-            const auto& entries = desktopEntries();
-            std::string appKey;
-            if (!s.applicationBinary.empty()) {
-              appKey = s.applicationBinary;
-              std::ranges::transform(appKey, appKey.begin(), [](unsigned char c) { return std::tolower(c); });
-            } else if (!s.applicationName.empty()) {
-              appKey = s.applicationName;
-              std::ranges::transform(appKey, appKey.begin(), [](unsigned char c) { return std::tolower(c); });
+          // Group view for collapse/expand state.
+          d.soundGroups.push_back({});
+          auto& gv = d.soundGroups.back();
+          gv.busName = rep->name;
+          gv.isSingle = isSingle;
+          // Restore collapsed state if this group existed before rebuild.
+          auto it = savedCollapsed.find(rep->name);
+          gv.collapsed = (it != savedCollapsed.end()) ? it->second : true;
+
+          if (isSingle) {
+            // ---- Single-instance app: plain row card, no grouping wrapper ----
+            const auto& s = *allStreams[ag.streamIndices.front()].node;
+            const bool isRec = allStreams[0].isRecording;
+
+            auto rowCard = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x141416)},
+                                     .border = ColorSpec{.fixed = rgbHex(0x2B2B2F)}, .borderWidth = 1.0F,
+                                     .radius = 10.0F, .width = rowW - 24.0F, .height = rowH});
+            rowCard->setPosition(rowX + 12.0F, absY);
+            auto* rowCardPtr = static_cast<Box*>(d.soundStreamList->addChild(std::move(rowCard)));
+            d.soundStreamRows.push_back(rowCardPtr);
+            gv.headerCard = rowCardPtr;
+            gv.instanceRows.push_back(rowCardPtr);
+
+            // App icon.
+            std::string iconPath;
+            if (!s.iconName.empty()) {
+              iconPath = instance.iconResolver.resolve(s.iconName, 24);
             }
-            if (!appKey.empty()) {
-              if (auto entry = app_identity::findDesktopEntry(appKey, entries); entry.has_value() && !entry->icon.empty()) {
-                iconPath = instance.iconResolver.resolve(entry->icon, 24);
+            if (iconPath.empty()) {
+              const auto& entries = desktopEntries();
+              std::string appKey;
+              if (!s.applicationBinary.empty()) {
+                appKey = s.applicationBinary;
+                std::ranges::transform(appKey, appKey.begin(), [](unsigned char c) { return std::tolower(c); });
+              } else if (!s.applicationName.empty()) {
+                appKey = s.applicationName;
+                std::ranges::transform(appKey, appKey.begin(), [](unsigned char c) { return std::tolower(c); });
+              }
+              if (!appKey.empty()) {
+                if (auto entry = app_identity::findDesktopEntry(appKey, entries); entry.has_value() && !entry->icon.empty()) {
+                  iconPath = instance.iconResolver.resolve(entry->icon, 24);
+                }
               }
             }
-          }
-          if (iconPath.empty()) {
-            auto iconGlyph = ui::glyph({.glyph = "apps", .glyphSize = 16.0F,
-                                         .color = ColorSpec{.fixed = kNotchTextMuted}});
-            iconGlyph->setPosition(14.0F, 9.0F);
-            cardPtr->addChild(std::move(iconGlyph));
+            if (iconPath.empty()) {
+              auto iconGlyph = ui::glyph({.glyph = "apps", .glyphSize = 16.0F,
+                                           .color = ColorSpec{.fixed = kNotchTextMuted}});
+              iconGlyph->setPosition(14.0F, 9.0F);
+              rowCardPtr->addChild(std::move(iconGlyph));
+            } else {
+              auto iconImg = ui::image({.fit = ImageFit::Cover, .radius = 6.0F,
+                                        .width = 24.0F, .height = 24.0F});
+              iconImg->setPosition(14.0F, 9.0F);
+              iconImg->setSourceFile(renderer, iconPath, 24, true);
+              rowCardPtr->addChild(std::move(iconImg));
+            }
+
+            // App name (bold, white, ellipsized).
+            auto nameLbl = ui::label({.text = s.applicationName.empty() ? s.name : s.applicationName,
+                                       .fontSize = 13.0F, .fontWeight = FontWeight::Bold,
+                                       .color = ColorSpec{.fixed = kNotchText},
+                                       .maxWidth = 220.0F, .maxLines = 1,
+                                       .ellipsize = TextEllipsize::End});
+            nameLbl->setPosition(50.0F, 14.0F);
+            rowCardPtr->addChild(std::move(nameLbl));
+
+            // Single stream slider: x = 620, y = 12, width = 180.
+            auto slider = static_cast<Slider*>(rowCardPtr->addChild(ui::slider({
+                .minValue = 0.0F, .maxValue = 1.0F, .step = 0.01F,
+                .value = std::clamp(s.volume, 0.0f, 1.0f),
+                .trackHeight = Style::sliderTrackHeight,
+                .thumbSize = Style::sliderThumbSize,
+                .controlHeight = Style::controlHeightSm,
+                .width = 180.0F,
+                .onValueChanged = [this, id = s.id, isRec](double value) {
+                  if (m_audio != nullptr) {
+                    if (isRec) m_audio->setSourceOutputVolume(id, static_cast<float>(value));
+                    else m_audio->setProgramOutputVolume(id, static_cast<float>(value));
+                  }
+                },
+                .configure = [](Slider& ctrl) {
+                  ctrl.setFillColor(ColorSpec{.fixed = kNotchText});
+                  ctrl.setTrackColor(scaleAlpha(ColorSpec{.fixed = kNotchText}, 0.30F));
+                },
+            })));
+            slider->setPosition(620.0F, 12.0F);
+            slider->setSize(180.0F, slider->height());
+            slider->layout(renderer);
+            d.soundStreamSliders.push_back(slider);
+            gv.instanceSliders.push_back(slider);
+            gv.masterSlider = slider; // single slider doubles as master
+
+            // Single stream mute button.
+            auto muteBtn = this->makeHoverButton(instance,
+                s.muted ? (isRec ? "microphone-off" : "volume-off") : (isRec ? "microphone" : "volume"), nullptr,
+                [this, id = s.id, muted = s.muted, isRec]() {
+                  if (m_audio != nullptr) {
+                    if (isRec) m_audio->setSourceOutputMuted(id, !muted);
+                    else m_audio->setProgramOutputMuted(id, !muted);
+                  }
+                },
+                32.0F, 16.0F);
+            muteBtn->setPosition(908.0F, 6.0F);
+            muteBtn->layout(renderer);
+            rowCardPtr->addChild(std::move(muteBtn));
+
+            // Integer volume readout.
+            auto pctLbl = ui::label({.text = std::format("{:.0f}", s.volume * 100.0),
+                                      .fontSize = 11.0F,
+                                      .color = ColorSpec{.fixed = kNotchTextMuted},
+                                      .minWidth = 36.0F});
+            pctLbl->setTextAlign(TextAlign::End);
+            pctLbl->measure(renderer);
+            pctLbl->setPosition(860.0F, 14.0F);
+            rowCardPtr->addChild(std::move(pctLbl));
+
+            groupCursor += 1; // single row
           } else {
-            auto iconImg = ui::image({.fit = ImageFit::Cover, .radius = 6.0F,
-                                      .width = 24.0F, .height = 24.0F});
-            iconImg->setPosition(14.0F, 9.0F);
-            iconImg->setSourceFile(renderer, iconPath, 24, true);
-            cardPtr->addChild(std::move(iconImg));
+            // ---- Multi-instance app: container card with header + instances ----
+            const float instH = 34.0F;
+            const float instGap = 6.0F;
+            const float headerBottomGap = 8.0F;
+            float containerHeight = rowH;
+            if (!gv.collapsed) {
+              containerHeight = rowH + headerBottomGap +
+                  static_cast<float>(ag.streamIndices.size()) * instH +
+                  static_cast<float>(ag.streamIndices.size() - 1) * instGap;
+            }
+            auto container = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x1A1A1D)},
+                                       .border = ColorSpec{.fixed = rgbHex(0x2A2A2F)}, .borderWidth = 1.0F,
+                                       .radius = 10.0F, .width = rowW - 24.0F, .height = containerHeight});
+            container->setPosition(rowX + 12.0F, absY);
+            auto* containerPtr = static_cast<Box*>(d.soundStreamList->addChild(std::move(container)));
+            d.soundStreamRows.push_back(containerPtr);
+            gv.containerCard = containerPtr;
+            gv.headerCard = containerPtr;
+
+            // ---- Group header card ----
+            auto card = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x141416)},
+                                 .border = ColorSpec{.fixed = rgbHex(0x2B2B2F)}, .borderWidth = 1.0F,
+                                 .radius = 10.0F, .width = rowW - 24.0F, .height = rowH});
+            card->setPosition(0.0F, 0.0F);
+            auto* cardPtr = static_cast<Box*>(containerPtr->addChild(std::move(card)));
+            d.soundStreamRows.push_back(cardPtr);
+
+            // Real app icon.
+            std::string iconPath;
+            if (!rep->iconName.empty()) {
+              iconPath = instance.iconResolver.resolve(rep->iconName, 24);
+            }
+            if (iconPath.empty()) {
+              const auto& entries = desktopEntries();
+              std::string appKey;
+              if (!rep->applicationBinary.empty()) {
+                appKey = rep->applicationBinary;
+                std::ranges::transform(appKey, appKey.begin(), [](unsigned char c) { return std::tolower(c); });
+              } else if (!rep->applicationName.empty()) {
+                appKey = rep->applicationName;
+                std::ranges::transform(appKey, appKey.begin(), [](unsigned char c) { return std::tolower(c); });
+              }
+              if (!appKey.empty()) {
+                if (auto entry = app_identity::findDesktopEntry(appKey, entries); entry.has_value() && !entry->icon.empty()) {
+                  iconPath = instance.iconResolver.resolve(entry->icon, 24);
+                }
+              }
+            }
+            if (iconPath.empty()) {
+              auto iconGlyph = ui::glyph({.glyph = "apps", .glyphSize = 16.0F,
+                                           .color = ColorSpec{.fixed = kNotchTextMuted}});
+              iconGlyph->setPosition(14.0F, 9.0F);
+              cardPtr->addChild(std::move(iconGlyph));
+            } else {
+              auto iconImg = ui::image({.fit = ImageFit::Cover, .radius = 6.0F,
+                                        .width = 24.0F, .height = 24.0F});
+              iconImg->setPosition(14.0F, 9.0F);
+              iconImg->setSourceFile(renderer, iconPath, 24, true);
+              cardPtr->addChild(std::move(iconImg));
+            }
+
+            // App name (bold, white, ellipsized).
+            auto nameLbl = ui::label({.text = rep->applicationName.empty() ? rep->name : rep->applicationName,
+                                       .fontSize = 13.0F, .fontWeight = FontWeight::Bold,
+                                       .color = ColorSpec{.fixed = kNotchText},
+                                       .maxWidth = 220.0F, .maxLines = 1,
+                                       .ellipsize = TextEllipsize::End});
+            nameLbl->setPosition(50.0F, 14.0F);
+            cardPtr->addChild(std::move(nameLbl));
+
+            // Master mute button.
+            bool anyMuted = true;
+            for (auto idx : ag.streamIndices) {
+              const auto& s = *allStreams[idx].node;
+              if (!s.muted) { anyMuted = false; }
+            }
+            auto masterMuteBtn = this->makeHoverButton(instance,
+                anyMuted ? "volume-off" : "volume", nullptr,
+                [this, &ag, &allStreams]() {
+                  if (m_audio == nullptr) return;
+                  for (auto idx : ag.streamIndices) {
+                    const auto& s = *allStreams[idx].node;
+                    if (!allStreams[idx].isRecording) m_audio->setProgramOutputMuted(s.id, true);
+                    else m_audio->setSourceOutputMuted(s.id, true);
+                  }
+                },
+                32.0F, 16.0F);
+            masterMuteBtn->setPosition(810.0F, 6.0F);
+            masterMuteBtn->layout(renderer);
+            gv.masterMuteBtn = static_cast<Button*>(masterMuteBtn.get());
+            cardPtr->addChild(std::move(masterMuteBtn));
+
+            // Master volume slider: x = 620, y = 12, width = 180.
+            auto masterSlider = static_cast<Slider*>(cardPtr->addChild(ui::slider({
+                .minValue = 0.0F, .maxValue = 1.0F, .step = 0.01F,
+                .value = rep->volume,
+                .trackHeight = Style::sliderTrackHeight,
+                .thumbSize = Style::sliderThumbSize,
+                .controlHeight = Style::controlHeightSm,
+                .width = 180.0F,
+                .onValueChanged = [this, &ag, &allStreams](double value) {
+                  if (m_audio == nullptr) return;
+                  for (auto idx : ag.streamIndices) {
+                    const auto& s = *allStreams[idx].node;
+                    if (!allStreams[idx].isRecording) m_audio->setProgramOutputVolume(s.id, static_cast<float>(value));
+                    else m_audio->setSourceOutputVolume(s.id, static_cast<float>(value));
+                  }
+                },
+                .configure = [](Slider& ctrl) {
+                  ctrl.setFillColor(ColorSpec{.fixed = kNotchText});
+                  ctrl.setTrackColor(scaleAlpha(ColorSpec{.fixed = kNotchText}, 0.30F));
+                },
+            })));
+            masterSlider->setPosition(620.0F, 12.0F);
+            masterSlider->setSize(180.0F, masterSlider->height());
+            masterSlider->layout(renderer);
+            d.soundStreamSliders.push_back(masterSlider);
+            gv.masterSlider = masterSlider;
+
+            auto* g = &gv;
+
+            // ---- Per-instance rows (hidden when collapsed) ----
+            int instIdx = 0;
+            for (auto idx : ag.streamIndices) {
+              const auto& s = *allStreams[idx].node;
+              const bool isRec = allStreams[idx].isRecording;
+              const float instRelY = rowH + headerBottomGap + instIdx * (instH + instGap);
+
+              auto rowCard = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x141416)},
+                                       .border = ColorSpec{.fixed = rgbHex(0x2B2B2F)}, .borderWidth = 1.0F,
+                                       .radius = 10.0F, .width = rowW - 24.0F, .height = instH});
+              rowCard->setPosition(0.0F, instRelY);
+              rowCard->setVisible(!g->collapsed);
+              auto* rowCardPtr = static_cast<Box*>(containerPtr->addChild(std::move(rowCard)));
+              d.soundStreamRows.push_back(rowCardPtr);
+              g->instanceRows.push_back(rowCardPtr);
+
+              // Instance name (smaller).
+              auto instNameLbl = ui::label({.text = s.streamTitle.empty() ? s.name : s.streamTitle,
+                                             .fontSize = 11.0F, .fontWeight = FontWeight::Medium,
+                                             .color = ColorSpec{.fixed = kNotchTextMuted},
+                                             .maxWidth = 220.0F, .maxLines = 1,
+                                             .ellipsize = TextEllipsize::End});
+              instNameLbl->setPosition(50.0F, 14.0F);
+              rowCardPtr->addChild(std::move(instNameLbl));
+
+              // Instance mute button.
+              auto instMuteBtn = this->makeHoverButton(instance,
+                  s.muted ? (isRec ? "microphone-off" : "volume-off") : (isRec ? "microphone" : "volume"), nullptr,
+                  [this, id = s.id, muted = s.muted, isRec]() {
+                    if (m_audio != nullptr) {
+                      if (isRec) m_audio->setSourceOutputMuted(id, !muted);
+                      else m_audio->setProgramOutputMuted(id, !muted);
+                    }
+                  },
+                  32.0F, 16.0F);
+              instMuteBtn->setPosition(880.0F, 6.0F);
+              instMuteBtn->layout(renderer);
+              rowCardPtr->addChild(std::move(instMuteBtn));
+
+              // Instance slider.
+              auto slider = static_cast<Slider*>(rowCardPtr->addChild(ui::slider({
+                  .minValue = 0.0F, .maxValue = 1.0F, .step = 0.01F,
+                  .value = std::clamp(s.volume, 0.0f, 1.0f),
+                  .trackHeight = Style::sliderTrackHeight,
+                  .thumbSize = Style::sliderThumbSize,
+                  .controlHeight = Style::controlHeightSm,
+                  .width = 180.0F,
+                  .onValueChanged = [this, id = s.id, isRec](double value) {
+                    if (m_audio != nullptr) {
+                      if (isRec) m_audio->setSourceOutputVolume(id, static_cast<float>(value));
+                      else m_audio->setProgramOutputVolume(id, static_cast<float>(value));
+                    }
+                  },
+                  .configure = [](Slider& ctrl) {
+                    ctrl.setFillColor(ColorSpec{.fixed = kNotchText});
+                    ctrl.setTrackColor(scaleAlpha(ColorSpec{.fixed = kNotchText}, 0.30F));
+                  },
+              })));
+              slider->setPosition(620.0F, 10.0F);
+              slider->setSize(180.0F, slider->height());
+              slider->layout(renderer);
+              d.soundStreamSliders.push_back(slider);
+              g->instanceSliders.push_back(slider);
+
+              // Integer volume readout.
+              auto pctLbl = ui::label({.text = std::format("{:.0f}", s.volume * 100.0),
+                                        .fontSize = 11.0F,
+                                        .color = ColorSpec{.fixed = kNotchTextMuted},
+                                        .minWidth = 36.0F});
+              pctLbl->setTextAlign(TextAlign::End);
+              pctLbl->measure(renderer);
+              pctLbl->setPosition(860.0F, 14.0F);
+              rowCardPtr->addChild(std::move(pctLbl));
+              instIdx++;
+            }
+
+            // Chevron toggle button at right of group header.
+            Glyph* chevronGlyph = nullptr;
+            auto chevronBtn = this->makeHoverButton(instance,
+                g->collapsed ? "chevron-right" : "chevron-down", &chevronGlyph,
+                [this, &d, gIdx = static_cast<std::size_t>(d.soundGroups.size() - 1)]() {
+                  if (gIdx < d.soundGroups.size()) {
+                    d.soundGroups[gIdx].collapsed = !d.soundGroups[gIdx].collapsed;
+                    if (d.soundGroups[gIdx].chevronGlyph != nullptr) {
+                      d.soundGroups[gIdx].chevronGlyph->setGlyph(
+                          d.soundGroups[gIdx].collapsed ? "chevron-right" : "chevron-down");
+                    }
+                    d.soundStreamSnapshotHash = "0"; // force immediate re-render
+                  }
+                },
+                32.0F, 16.0F);
+            chevronBtn->setPosition(855.0F, 6.0F);
+            chevronBtn->layout(renderer);
+            cardPtr->addChild(std::move(chevronBtn));
+            gv.chevronGlyph = chevronGlyph;
+
+            groupCursor += static_cast<int>(1 + ag.streamIndices.size()); // header + instances
           }
-
-          // App name (bold, white, ellipsized, vertically centered).
-          auto nameLbl = ui::label({.text = s.applicationName.empty() ? s.name : s.applicationName,
-                                     .fontSize = 13.0F, .fontWeight = FontWeight::Bold,
-                                     .color = ColorSpec{.fixed = kNotchText},
-                                     .maxWidth = 178.0F, .maxLines = 1,
-                                     .ellipsize = TextEllipsize::End});
-          nameLbl->setPosition(50.0F, 14.0F);
-          cardPtr->addChild(std::move(nameLbl));
-
-          // Mute button: volume/volume-off or microphone/microphone-off.
-          auto muteBtn = this->makeHoverButton(instance,
-              isRec ? (s.muted ? "microphone-off" : "microphone")
-                    : (s.muted ? "volume-off" : "volume"), nullptr,
-              [this, id = s.id, muted = s.muted, isRec]() {
-                if (m_audio != nullptr) {
-                  if (isRec) m_audio->setSourceOutputMuted(id, !muted);
-                  else m_audio->setProgramOutputMuted(id, !muted);
-                }
-              },
-              32.0F, 16.0F);
-          muteBtn->setPosition(908.0F, 6.0F);
-          muteBtn->layout(renderer);
-          cardPtr->addChild(std::move(muteBtn));
-
-          // Stream slider: x = 240, y = 12, width = 610, white fill.
-          auto slider = static_cast<Slider*>(cardPtr->addChild(ui::slider({
-              .minValue = 0.0F, .maxValue = 1.0F, .step = 0.01F,
-              .value = std::clamp(s.volume, 0.0f, 1.0f),
-              .trackHeight = Style::sliderTrackHeight,
-              .thumbSize = Style::sliderThumbSize,
-              .controlHeight = Style::controlHeightSm,
-              .width = 610.0F,
-              .onValueChanged = [this, id = s.id, isRec](double value) {
-                if (m_audio != nullptr) {
-                  if (isRec) m_audio->setSourceOutputVolume(id, static_cast<float>(value));
-                  else m_audio->setProgramOutputVolume(id, static_cast<float>(value));
-                }
-              },
-              .configure = [](Slider& ctrl) {
-                ctrl.setFillColor(ColorSpec{.fixed = kNotchText});
-                ctrl.setTrackColor(scaleAlpha(ColorSpec{.fixed = kNotchText}, 0.30F));
-              },
-          })));
-          slider->setPosition(240.0F, 12.0F);
-          slider->setSize(610.0F, slider->height());
-          slider->layout(renderer);
-          d.soundStreamSliders.push_back(slider);
-
-          // Integer volume readout (right-aligned, white, 0-100, no % sign).
-          auto pctLbl = ui::label({.text = std::format("{:.0f}", s.volume * 100.0),
-                                    .fontSize = 13.0F,
-                                    .color = ColorSpec{.fixed = kNotchText},
-                                    .minWidth = 36.0F});
-          pctLbl->setTextAlign(TextAlign::End);
-          pctLbl->measure(renderer);
-          pctLbl->setPosition(860.0F, 14.0F);
-          cardPtr->addChild(std::move(pctLbl));
         }
       }
     }
+
+    // Refresh existing group content (volumes, mute states, collapsed state).
+    std::size_t gi = 0;
+    for (auto& ag : appGroups) {
+      if (gi >= d.soundGroups.size()) break;
+      auto& gv = d.soundGroups[gi];
+      const auto& rep = *allStreams[ag.streamIndices.front()].node;
+
+      // Update master volume slider.
+      if (gv.masterSlider != nullptr && !gv.masterSlider->dragging()) {
+        gv.masterSlider->setValue(rep.volume);
+      }
+
+      // Update instance sliders.
+      for (std::size_t ii = 0; ii < ag.streamIndices.size() && ii < gv.instanceSliders.size(); ++ii) {
+        const auto& s = *allStreams[ag.streamIndices[ii]].node;
+        if (gv.instanceSliders[ii] != nullptr && !gv.instanceSliders[ii]->dragging()) {
+          gv.instanceSliders[ii]->setValue(s.volume);
+        }
+      }
+      gi++;
+    }
+
+    // Update instance row visibility based on collapsed state.
+    // Single-instance apps are always visible (no grouping wrapper).
+    for (auto& gv : d.soundGroups) {
+      if (gv.isSingle) continue;
+      for (auto* row : gv.instanceRows) {
+        row->setVisible(!gv.collapsed);
+      }
+    }
   }
+
+  // Tab 9 — Bluetooth Devices (2-card layout): refresh and render device lists.
 
   // Tab 9 — Bluetooth Devices (2-card layout): refresh and render device lists.
   // Also refresh when Bluetooth state/devices changed (e.g. after clicking Scan
   // on the Sound tab) so the UI reflects live discovery state.
   if (m_bluetooth != nullptr && (activeTab == 9 || d.needsBluetoothRefresh)) {
     Renderer& renderer = instance.surface->renderTarget().renderer();
-    m_bluetooth->refresh();
     d.needsBluetoothRefresh = false;
     const auto& state = m_bluetooth->state();
+
+    // Auto-start discovery when the Bluetooth tab opens so nearby (including
+    // unpaired/untrusted) devices appear without the user having to click Scan.
+    if (activeTab == 9 && d.m_bluetoothLastActiveTab != 9) {
+      d.m_bluetoothScanRequested = true;
+      d.m_bluetoothLastActiveTab = 9;
+      d.btDevicesScrollY = 0.0F;
+    }
+
+    // If a scan is requested, ensure the adapter is powered on and BlueZ
+    // discovery is actually running. Power-on is async, so keep the request
+    // pending until Powered=true, then call StartDiscovery.
+    if (d.m_bluetoothScanRequested) {
+      if (!state.powered) {
+        if (!d.m_bluetoothPowerOnPending) {
+          m_bluetooth->setPowered(true);
+          d.m_bluetoothPowerOnPending = true;
+        }
+      } else {
+        m_bluetooth->startDiscovery();
+        d.m_bluetoothScanRequested = false;
+        d.m_bluetoothPowerOnPending = false;
+      }
+    }
 
     // Left card: custom power toggle visual state.
     if (d.btPowerTrack != nullptr && d.btPowerThumb != nullptr) {
@@ -6517,10 +6878,14 @@ void Bar::updateNotchContent(BarInstance& instance) {
     std::ranges::sort(connected, cmp);
     std::ranges::sort(paired, cmp);
     std::ranges::sort(available, cmp);
-    std::vector<const BluetoothDeviceInfo*> unified;
-    unified.reserve(paired.size() + available.size());
-    unified.insert(unified.end(), paired.begin(), paired.end());
-    unified.insert(unified.end(), available.begin(), available.end());
+
+    // Live-search empty state: show "No matching devices" when a non-empty search
+    // filter matches nothing, so it doesn't look like scanning found nothing.
+    const bool searchActive = !d.btSearchText.empty();
+    if (d.btNoMatchesLabel != nullptr) {
+      d.btNoMatchesLabel->setPosition(20.0F, 6.0F);
+      d.btNoMatchesLabel->setVisible(searchActive && !allDevs.empty() && filtered.empty());
+    }
 
     // ---- Left Card: Connected Device Telemetry Rows ----
     if (d.btConnectedList != nullptr) {
@@ -6614,106 +6979,160 @@ void Bar::updateNotchContent(BarInstance& instance) {
       }
     }
 
-    // ---- Right Card: Unified Device List (3 fixed slots with smooth scroll) ----
+    // ---- Right Card: Unified Device List (scrolling with Paired/Available sections) ----
     if (d.btDevicesList != nullptr) {
       const float rowStride = 46.0F;
-      // Pack devices contiguously into slots 0, 1, 2.
-      int visibleCount = std::min(3, static_cast<int>(unified.size()));
+      const float viewportH = 140.0F;
+
+      // Build ordered item list: section headers interspersed with devices.
+      // Paired devices (Paired == true) come first, then available/unpaired
+      // devices (Paired == false, including untrusted/untrusted).
+      struct ListItem {
+        bool isHeader;
+        std::string sectionLabel;
+        const BluetoothDeviceInfo* dev;
+      };
+      std::vector<ListItem> items;
+      if (!paired.empty()) {
+        items.push_back({true, "Paired devices", nullptr});
+        for (auto* dev : paired) items.push_back({false, "", dev});
+      }
+      if (!available.empty()) {
+        items.push_back({true, "Available devices", nullptr});
+        for (auto* dev : available) items.push_back({false, "", dev});
+      }
+
+      const int itemCount = static_cast<int>(items.size());
       const float maxScrollY = std::max(0.0f,
-          static_cast<float>(unified.size() - static_cast<size_t>(visibleCount)) * rowStride);
+          static_cast<float>(itemCount) * rowStride - viewportH);
       // Clamp scroll offset.
       if (d.btDevicesScrollY < 0.0F) d.btDevicesScrollY = 0.0F;
       if (d.btDevicesScrollY > maxScrollY) d.btDevicesScrollY = maxScrollY;
       float subPixelOffset = d.btDevicesScrollY;
 
-      for (int i = 0; i < 3; ++i) {
-        // Clear previous slot content.
-        for (auto* child : d.btDeviceSlotContents[i]) {
-          d.btDeviceSlots[i]->removeChild(child);
-        }
-        d.btDeviceSlotContents[i].clear();
+      // Render items that fall within the viewport into the 3 fixed slots.
+      float rowY = -subPixelOffset;
+      int slotIdx = 0;
 
-        auto* slot = d.btDeviceSlots[i];
-        if (i < visibleCount) {
-          auto* dev = unified[static_cast<size_t>(i)];
+      for (int itemIdx = 0; itemIdx < itemCount && slotIdx < 3; ++itemIdx) {
+        const auto& item = items[itemIdx];
+        float itemBottom = rowY + rowStride;
 
-          slot->setPosition(20.0F, static_cast<float>(i) * rowStride - subPixelOffset);
+        // Check if this item overlaps the viewport.
+        if (itemBottom > 0.0F && rowY < viewportH) {
+          auto* slot = d.btDeviceSlots[slotIdx];
+
+          // Clear previous slot content.
+          for (auto* child : d.btDeviceSlotContents[slotIdx]) {
+            slot->removeChild(child);
+          }
+          d.btDeviceSlotContents[slotIdx].clear();
+
+          slot->setPosition(20.0F, rowY);
+          slot->setSize(560.0F, 40.0F);
           slot->setVisible(true);
 
           const float rowX = 20.0F;
-          const float slotY = static_cast<float>(i) * rowStride - subPixelOffset;
-          const float rowH = 40.0F;
+          const float slotY = rowY;
 
-          // Device-type glyph (x = 32 within slot, centered vertically).
-          const char* devGlyph = btDeviceGlyph(dev->kind);
-          // Override with headphones glyph for audio headset devices.
-          std::string devNameLower = dev->alias.empty() ? dev->address : dev->alias;
-          std::ranges::transform(devNameLower, devNameLower.begin(),
-              [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-          if (devNameLower.find("soundcore") != std::string::npos ||
-              devNameLower.find("buds") != std::string::npos ||
-              devNameLower.find("headphone") != std::string::npos ||
-              devNameLower.find("airpods") != std::string::npos ||
-              devNameLower.find("audio") != std::string::npos) {
-            devGlyph = "headphones";
-          }
-          auto icon = ui::glyph({.glyph = devGlyph,
-                                  .glyphSize = 16.0F,
-                                  .color = ColorSpec{.fixed = dev->paired ? kNotchText : kNotchTextMuted}});
-          icon->setPosition(rowX + 12.0F, slotY + (rowH - 16.0F) * 0.5F);
-          slot->addChild(std::move(icon));
-          d.btDeviceSlotContents[i].push_back(static_cast<Node*>(slot->children().back().get()));
-
-          // Name & MAC/Status (x = 46 within slot).
-          std::string tag = dev->paired ? "Paired" : "Available";
-          std::string statusText = tag + " · " + dev->address;
-          auto nameLbl = ui::label({.text = dev->alias.empty() ? dev->address : dev->alias,
-                                     .fontSize = 13.0F, .fontWeight = FontWeight::Bold,
-                                     .color = ColorSpec{.fixed = kNotchText},
-                                     .maxWidth = 344.0F, .maxLines = 1,
-                                     .ellipsize = TextEllipsize::End});
-          nameLbl->setPosition(rowX + 26.0F, slotY + 6.0F);
-          slot->addChild(std::move(nameLbl));
-          d.btDeviceSlotContents[i].push_back(static_cast<Node*>(slot->children().back().get()));
-          auto statusLbl = ui::label({.text = statusText,
+          if (item.isHeader) {
+            // Section header label.
+            auto headerLbl = ui::label({.text = item.sectionLabel,
                                        .fontSize = 11.0F,
+                                       .fontWeight = FontWeight::Medium,
                                        .color = ColorSpec{.fixed = kNotchTextMuted}});
-          statusLbl->setPosition(rowX + 26.0F, slotY + 22.0F);
-          slot->addChild(std::move(statusLbl));
-          d.btDeviceSlotContents[i].push_back(static_cast<Node*>(slot->children().back().get()));
+            headerLbl->setPosition(rowX + 26.0F, slotY + 6.0F);
+            slot->addChild(std::move(headerLbl));
+            d.btDeviceSlotContents[slotIdx].push_back(static_cast<Node*>(slot->children().back().get()));
+          } else {
+            auto* dev = item.dev;
+            const float rowH = 40.0F;
 
-          // Right Action Buttons (y = 7 within slot).
-          std::string primaryLabel = dev->paired ? "Connect" : "Pair";
-          auto primaryGlyph = dev->paired ? "plug-connected" : "plus";
-          auto primaryBtn = this->makeHoverButton(instance, primaryGlyph, nullptr,
-              [this, path = dev->path, paired = dev->paired]() {
-                if (m_bluetooth != nullptr) {
-                  if (paired) m_bluetooth->connect(path);
-                  else m_bluetooth->pair(path);
-                }
-              },
-              26.0F, 13.0F);
-          primaryBtn->setPosition(rowX + 560.0F - 102.0F, slotY + (rowH - 13.0F) * 0.5F);
-          primaryBtn->layout(renderer);
-          slot->addChild(std::move(primaryBtn));
-          d.btDeviceSlotContents[i].push_back(static_cast<Node*>(slot->children().back().get()));
+            // Device-type glyph (x = 32 within slot, centered vertically).
+            const char* devGlyph = btDeviceGlyph(dev->kind);
+            // Override with headphones glyph for audio headset devices.
+            std::string devNameLower = dev->alias.empty() ? dev->address : dev->alias;
+            std::ranges::transform(devNameLower, devNameLower.begin(),
+                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (devNameLower.find("soundcore") != std::string::npos ||
+                devNameLower.find("buds") != std::string::npos ||
+                devNameLower.find("headphone") != std::string::npos ||
+                devNameLower.find("airpods") != std::string::npos ||
+                devNameLower.find("audio") != std::string::npos) {
+              devGlyph = "headphones";
+            }
+            auto icon = ui::glyph({.glyph = devGlyph,
+                                    .glyphSize = 16.0F,
+                                    .color = ColorSpec{.fixed = dev->paired ? kNotchText : kNotchTextMuted}});
+            icon->setPosition(rowX + 12.0F, slotY + (rowH - 16.0F) * 0.5F);
+            slot->addChild(std::move(icon));
+            d.btDeviceSlotContents[slotIdx].push_back(static_cast<Node*>(slot->children().back().get()));
 
-          // Forget/Remove icon button for paired devices only.
-          if (dev->paired) {
-            auto forgetBtn = this->makeHoverButton(instance, "trash", nullptr,
-                [this, path = dev->path]() {
-                  if (m_bluetooth != nullptr) m_bluetooth->forget(path);
+            // Name & MAC/Status (x = 46 within slot).
+            std::string tag = dev->paired ? "Paired" : "Available";
+            std::string statusText = tag + " · " + dev->address;
+            auto nameLbl = ui::label({.text = dev->alias.empty() ? dev->address : dev->alias,
+                                       .fontSize = 13.0F, .fontWeight = FontWeight::Bold,
+                                       .color = ColorSpec{.fixed = kNotchText},
+                                       .maxWidth = 344.0F, .maxLines = 1,
+                                       .ellipsize = TextEllipsize::End});
+            nameLbl->setPosition(rowX + 26.0F, slotY + 6.0F);
+            slot->addChild(std::move(nameLbl));
+            d.btDeviceSlotContents[slotIdx].push_back(static_cast<Node*>(slot->children().back().get()));
+            auto statusLbl = ui::label({.text = statusText,
+                                         .fontSize = 11.0F,
+                                         .color = ColorSpec{.fixed = kNotchTextMuted}});
+            statusLbl->setPosition(rowX + 26.0F, slotY + 22.0F);
+            slot->addChild(std::move(statusLbl));
+            d.btDeviceSlotContents[slotIdx].push_back(static_cast<Node*>(slot->children().back().get()));
+
+            // Right Action Buttons (y = 7 within slot).
+            std::string primaryLabel = dev->paired ? "Connect" : "Pair";
+            auto primaryGlyph = dev->paired ? "plug-connected" : "plus";
+            auto primaryBtn = this->makeHoverButton(instance, primaryGlyph, nullptr,
+                [this, path = dev->path, paired = dev->paired]() {
+                  if (m_bluetooth != nullptr) {
+                    if (paired) m_bluetooth->connect(path);
+                    else m_bluetooth->pair(path);
+                  }
                 },
                 26.0F, 13.0F);
-            forgetBtn->setPosition(rowX + 560.0F - 34.0F, slotY + (rowH - 13.0F) * 0.5F);
-            forgetBtn->layout(renderer);
-            slot->addChild(std::move(forgetBtn));
-            d.btDeviceSlotContents[i].push_back(static_cast<Node*>(slot->children().back().get()));
+            primaryBtn->setPosition(rowX + 560.0F - 102.0F, slotY + (rowH - 13.0F) * 0.5F);
+            primaryBtn->layout(renderer);
+            slot->addChild(std::move(primaryBtn));
+            d.btDeviceSlotContents[slotIdx].push_back(static_cast<Node*>(slot->children().back().get()));
+
+            // Forget/Remove icon button for paired devices only.
+            if (dev->paired) {
+              auto forgetBtn = this->makeHoverButton(instance, "trash", nullptr,
+                  [this, path = dev->path]() {
+                    if (m_bluetooth != nullptr) m_bluetooth->forget(path);
+                  },
+                  26.0F, 13.0F);
+              forgetBtn->setPosition(rowX + 560.0F - 34.0F, slotY + (rowH - 13.0F) * 0.5F);
+              forgetBtn->layout(renderer);
+              slot->addChild(std::move(forgetBtn));
+              d.btDeviceSlotContents[slotIdx].push_back(static_cast<Node*>(slot->children().back().get()));
+            }
           }
+
+          rowY += rowStride;
+          ++slotIdx;
+        } else if (rowY >= viewportH) {
+          // Past viewport, stop.
+          break;
         } else {
-          slot->setVisible(false);
+          // Item is above viewport, skip but advance.
+          rowY += rowStride;
         }
       }
+
+      // Hide remaining slots.
+      for (; slotIdx < 3; ++slotIdx) {
+        d.btDeviceSlots[slotIdx]->setVisible(false);
+      }
+
+      d.btDevicesList->layout(renderer);
     }
   }
 
@@ -6877,6 +7296,50 @@ void Bar::updateNotchContent(BarInstance& instance) {
     }
     if (d.sysNetTx != nullptr) {
       d.sysNetTx->setText(std::format("TX: {:.0f} B/s", stats.netTxBytesPerSec));
+    }
+  }
+}
+
+void Bar::layoutSoundGroups(BarInstance& instance, Renderer& renderer) {
+  auto& d = instance.notchDashboard;
+  if (d.soundStreamList == nullptr || d.soundGroups.empty()) {
+    return;
+  }
+
+  const float rowY0 = 0.0F;
+  const float rowStride = 52.0F;
+  const float instH = 34.0F;
+  const float rowX = 12.0F;
+  const float rowW = 952.0F - 24.0F;
+  const float rowH = 42.0F;
+
+  float groupCursor = 0;
+  for (auto& gv : d.soundGroups) {
+    const float absY = rowY0 + groupCursor * rowStride - d.soundAppsScrollY;
+
+    if (gv.isSingle) {
+      // Single-instance app: position the card directly, no container.
+      if (gv.headerCard != nullptr) {
+        gv.headerCard->setPosition(rowX, absY);
+        gv.headerCard->setSize(rowW, rowH);
+      }
+      groupCursor += 1; // single row
+    } else {
+      // Multi-instance app: position container card.
+      float containerHeight = rowH;
+      if (!gv.collapsed) {
+        const float instH = 34.0F;
+        const float instGap = 6.0F;
+        const float headerBottomGap = 8.0F;
+        containerHeight = rowH + headerBottomGap +
+            static_cast<float>(gv.instanceRows.size()) * instH +
+            static_cast<float>(gv.instanceRows.size() - 1) * instGap;
+      }
+      if (gv.headerCard != nullptr) {
+        gv.headerCard->setPosition(rowX, absY);
+        gv.headerCard->setSize(rowW, containerHeight);
+      }
+      groupCursor += static_cast<int>(1 + gv.instanceRows.size()); // header + instances
     }
   }
 }
@@ -9211,6 +9674,7 @@ void Bar::rebuildNotchTabCalendarDayGrid(BarInstance& instance) {
 void Bar::buildNotchTabSearch(BarInstance& instance) {
   auto& d = instance.notchDashboard;
   Node* t = d.tabs[7];
+  const float scale = static_cast<float>(instance.scale);
 
   // Search bar.
   auto searchBar = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
@@ -9231,11 +9695,17 @@ void Bar::buildNotchTabSearch(BarInstance& instance) {
   input->setSubmitOnEnter(true);
   d.searchInput = static_cast<Input*>(t->addChild(std::move(input)));
 
-  // App results list container.
-  d.searchResultsList = static_cast<Node*>(t->addChild(ui::node({.x = 16.0F, .y = 46.0F,
-                                                                 .width = kNotchContentW - 32.0F,
-                                                                 .height = kNotchContentH - 52.0F,
-                                                                 .clipChildren = true})));
+  // App results list container (scrollable).
+  auto resultsScroll = ui::scrollView({
+      .scrollbarVisible = true,
+      .width = kNotchContentW - 32.0F,
+      .height = kNotchContentH - 52.0F,
+  });
+  d.searchResultsList = static_cast<ScrollView*>(t->addChild(std::move(resultsScroll)));
+  d.searchResultsList->setPosition(16.0F, 46.0F);
+  auto* resultsContent = d.searchResultsList->content();
+  resultsContent->setDirection(FlexDirection::Vertical);
+  resultsContent->setGap(4.0F * scale);
 
   // Scan /usr/share/applications for .desktop files.
   const std::string appDir = "/usr/share/applications";
@@ -9260,21 +9730,19 @@ void Bar::buildNotchTabSearch(BarInstance& instance) {
     }
   }
 
-  const float cardY0 = 46.0F;
   const float cardH = 44.0F;
-  const float cardStep = 48.0F;
-  const std::size_t kMaxResults = 8;
 
   auto clearResults = [&]() {
-    for (auto* node : d.searchResultNodes) {
-      t->removeChild(node);
+    if (d.searchResultsList != nullptr) {
+      auto* content = d.searchResultsList->content();
+      while (!content->children().empty()) {
+        content->removeChild(content->children().front().get());
+      }
     }
     d.searchResultNodes.clear();
     d.searchAppCards.clear();
-    if (d.searchEmptyLabel != nullptr) {
-      t->removeChild(d.searchEmptyLabel);
-      d.searchEmptyLabel = nullptr;
-    }
+    // The while loop above already removed d.searchEmptyLabel from content.
+    d.searchEmptyLabel = nullptr;
     d.searchEmptyShown = false;
   };
 
@@ -9284,57 +9752,58 @@ void Bar::buildNotchTabSearch(BarInstance& instance) {
     std::string qLower = query;
     std::transform(qLower.begin(), qLower.end(), qLower.begin(), [](unsigned char c) { return std::tolower(c); });
 
+    if (d.searchResultsList == nullptr) {
+      return;
+    }
+    auto* content = d.searchResultsList->content();
+
     std::size_t shown = 0;
     for (const auto& app : d.searchAllApps) {
-      if (shown >= kMaxResults) break;
       std::string nameLower = app.name;
       std::transform(nameLower.begin(), nameLower.end(), nameLower.begin(), [](unsigned char c) { return std::tolower(c); });
       if (!query.empty() && nameLower.find(qLower) == std::string::npos) continue;
 
-      float y = cardY0 + static_cast<float>(shown) * cardStep;
-
       auto card = ui::box({.fill = ColorSpec{.fixed = kNotchCard},
                            .border = ColorSpec{.fixed = kNotchHairline}, .borderWidth = 1.0F,
-                           .radius = 8.0F, .width = 952.0F, .height = cardH});
-      card->setPosition(16.0F, y);
-      auto* cardPtr = static_cast<Box*>(t->addChild(std::move(card)));
+                           .radius = 8.0F, .width = kNotchContentW - 32.0F, .height = cardH});
+      auto* cardPtr = static_cast<Box*>(content->addChild(std::move(card)));
       d.searchAppCards.push_back(cardPtr);
       d.searchResultNodes.push_back(cardPtr);
 
       auto appIcon = ui::glyph({.glyph = "apps", .glyphSize = 20.0F,
                                 .color = ColorSpec{.fixed = kNotchText}});
-      appIcon->setPosition(32.0F, y + (cardH - 20.0F) * 0.5F);
-      auto* iconPtr = static_cast<Glyph*>(t->addChild(std::move(appIcon)));
+      appIcon->setPosition(32.0F, (cardH - 20.0F) * 0.5F);
+      auto* iconPtr = static_cast<Glyph*>(cardPtr->addChild(std::move(appIcon)));
       d.searchResultNodes.push_back(iconPtr);
 
       auto appNameLbl = ui::label({.text = app.name, .fontSize = 14.0F,
                                    .fontWeight = FontWeight::Bold, .color = ColorSpec{.fixed = kNotchText}});
-      appNameLbl->setPosition(64.0F, y + 6.0F);
-      auto* namePtr = static_cast<Label*>(t->addChild(std::move(appNameLbl)));
+      appNameLbl->setPosition(64.0F, 6.0F);
+      auto* namePtr = static_cast<Label*>(cardPtr->addChild(std::move(appNameLbl)));
       d.searchResultNodes.push_back(namePtr);
 
       auto appExecLbl = ui::label({.text = app.exec, .fontSize = 11.0F,
                                    .color = ColorSpec{.fixed = kNotchTextMuted}});
-      appExecLbl->setPosition(64.0F, y + 24.0F);
-      auto* execPtr = static_cast<Label*>(t->addChild(std::move(appExecLbl)));
+      appExecLbl->setPosition(64.0F, 24.0F);
+      auto* execPtr = static_cast<Label*>(cardPtr->addChild(std::move(appExecLbl)));
       d.searchResultNodes.push_back(execPtr);
 
-      auto area = ui::inputArea({.x = 16.0F, .y = y,
-                                 .width = 952.0F, .height = cardH,
+      auto area = ui::inputArea({.x = 0.0F, .y = 0.0F,
+                                 .width = kNotchContentW - 32.0F, .height = cardH,
                                  .onClick = [this, exec = app.exec](const InputArea::PointerData&) {
                                    std::string cmd = exec + " &";
                                    std::system(cmd.c_str());
                                  }});
-      auto* areaPtr = static_cast<InputArea*>(t->addChild(std::move(area)));
+      auto* areaPtr = static_cast<InputArea*>(cardPtr->addChild(std::move(area)));
       d.searchResultNodes.push_back(areaPtr);
 
       ++shown;
     }
 
     if (shown == 0 && !d.searchEmptyShown) {
-      d.searchEmptyLabel = static_cast<Label*>(t->addChild(ui::label({.text = "No applications found.",
-                                                                      .fontSize = 13.0F,
-                                                                      .color = ColorSpec{.fixed = kNotchTextMuted}})));
+      d.searchEmptyLabel = static_cast<Label*>(content->addChild(ui::label({.text = "No applications found.",
+                                                                            .fontSize = 13.0F,
+                                                                            .color = ColorSpec{.fixed = kNotchTextMuted}})));
       d.searchEmptyLabel->setPosition(16.0F, 60.0F);
       d.searchResultNodes.push_back(d.searchEmptyLabel);
       d.searchEmptyShown = true;
@@ -9527,6 +9996,15 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
   // Custom high-contrast Power Toggle Switch (x = 262, y = 13, w = 40, h = 22, radius = 11).
   bool btPowered = (m_bluetooth != nullptr && m_bluetooth->state().powered);
   float tgX = 262.0F, tgY = 13.0F, tgW = 40.0F, tgH = 22.0F;
+
+  // Hover pill behind the power toggle track.
+  auto powerHoverPill = ui::box({.fill = scaleAlpha(ColorSpec{.fixed = kNotchPill}, 0.0F),
+                                .radius = 13.0F, .width = 48.0F, .height = 30.0F,
+                                .participatesInLayout = false});
+  powerHoverPill->setPosition(tgX - 4.0F, tgY - 4.0F);
+  powerHoverPill->setVisible(false);
+  auto* powerHoverPillPtr = static_cast<Box*>(t->addChild(std::move(powerHoverPill)));
+
   auto track = ui::box({.fill = ColorSpec{.fixed = btPowered ? rgbHex(0xFFFFFF) : rgbHex(0x222225)},
                         .border = ColorSpec{.fixed = rgbHex(0x3A3A3F)}, .borderWidth = 1.0F,
                         .radius = 11.0F, .width = tgW, .height = tgH});
@@ -9542,6 +10020,12 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
   d.btPowerThumb = static_cast<Box*>(t->addChild(std::move(thumb)));
 
   auto toggleArea = ui::inputArea({.x = tgX, .y = tgY, .width = tgW, .height = tgH,
+                                   .onEnter = [this, inst = &instance, pill = powerHoverPillPtr](const InputArea::PointerData&) {
+                                     if (inst != nullptr) this->animateNotchHoverPill(*inst, pill, true);
+                                   },
+                                   .onLeave = [this, inst = &instance, pill = powerHoverPillPtr]() {
+                                     if (inst != nullptr) this->animateNotchHoverPill(*inst, pill, false);
+                                   },
                                    .onClick = notchVoidClick([this]() {
                                      if (m_bluetooth != nullptr)
                                        m_bluetooth->setPowered(!m_bluetooth->state().powered);
@@ -9616,6 +10100,14 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
 
   // Right-aligned Scan pill button (x = 860, y = 12, w = 92, h = 28).
   {
+    // Hover pill behind the scan button.
+    auto scanHoverPill = ui::box({.fill = scaleAlpha(ColorSpec{.fixed = kNotchPill}, 0.0F),
+                                  .radius = 10.0F, .width = 96.0F, .height = 32.0F,
+                                  .participatesInLayout = false});
+    scanHoverPill->setPosition(858.0F, 10.0F);
+    scanHoverPill->setVisible(false);
+    auto* scanHoverPillPtr = static_cast<Box*>(t->addChild(std::move(scanHoverPill)));
+
     auto pill = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x1C1C1F)},
                          .border = ColorSpec{.fixed = rgbHex(0x2B2B2F)}, .borderWidth = 1.0F,
                          .radius = 8.0F, .width = 92.0F, .height = 28.0F});
@@ -9639,23 +10131,36 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
     scanLabel->setPosition(scanStartX + scanGlyphPtr->width() + scanGap, 18.0F);
 
     auto scanArea = ui::inputArea({.x = 860.0F, .y = 12.0F, .width = 92.0F, .height = 28.0F,
-                                    .onClick = notchVoidClick([this]() {
-                                      if (m_bluetooth == nullptr) {
-                                        return;
-                                      }
-                                      if (!m_bluetooth->state().powered) {
-                                        kLog.info("bluetooth powering on before scan");
-                                        m_bluetooth->setPowered(true);
-                                        return;
-                                      }
-                                      if (m_bluetooth->state().discovering) {
-                                        kLog.info("bluetooth stopping discovery");
-                                        m_bluetooth->stopDiscovery();
-                                        return;
-                                      }
-                                      kLog.info("bluetooth scan triggered");
-                                      m_bluetooth->startDiscovery();
-                                    })});
+                                    .onEnter = [this, inst = &instance, pill = scanHoverPillPtr](const InputArea::PointerData&) {
+                                      if (inst != nullptr) this->animateNotchHoverPill(*inst, pill, true);
+                                    },
+                                    .onLeave = [this, inst = &instance, pill = scanHoverPillPtr]() {
+                                      if (inst != nullptr) this->animateNotchHoverPill(*inst, pill, false);
+                                    },
+        .onClick = notchVoidClick([this, &instance]() {
+          if (m_bluetooth == nullptr) {
+            return;
+          }
+          auto& dash = instance.notchDashboard;
+          if (!m_bluetooth->state().powered) {
+            kLog.info("bluetooth powering on before scan");
+            dash.m_bluetoothScanRequested = true;
+            dash.m_bluetoothPowerOnPending = false;
+            instance.notchDashboard.needsBluetoothRefresh = true;
+            return;
+          }
+          if (m_bluetooth->state().discovering) {
+            kLog.info("bluetooth stopping discovery");
+            dash.m_bluetoothScanRequested = false;
+            dash.m_bluetoothPowerOnPending = false;
+            m_bluetooth->stopDiscovery();
+            instance.notchDashboard.needsBluetoothRefresh = true;
+            return;
+          }
+          kLog.info("bluetooth scan triggered");
+          dash.m_bluetoothScanRequested = true;
+          instance.notchDashboard.needsBluetoothRefresh = true;
+        })});
     d.btScanArea = static_cast<InputArea*>(scanArea.get());
     t->addChild(std::move(scanArea));
   }
@@ -9681,15 +10186,13 @@ void Bar::buildNotchTabBluetooth(BarInstance& instance) {
     d.btDeviceSlots[i] = static_cast<Box*>(d.btDevicesList->addChild(std::move(slot)));
   }
 
-  // 3 fixed row slots (y = 0, 46, 92 within list node).
-  for (int i = 0; i < 3; ++i) {
-    auto slot = ui::box({.fill = ColorSpec{.fixed = rgbHex(0x1A1A1D)},
-                          .border = ColorSpec{.fixed = rgbHex(0x2B2B2F)}, .borderWidth = 1.0F,
-                          .radius = 10.0F, .width = 576.0F, .height = 40.0F});
-    slot->setPosition(12.0F, static_cast<float>(i) * 46.0F);
-    slot->setVisible(false);
-    d.btDeviceSlots[i] = static_cast<Box*>(d.btDevicesList->addChild(std::move(slot)));
-  }
+  // "No matching devices" empty state, shown when the live search filter matches nothing.
+  d.btNoMatchesLabel = static_cast<Label*>(d.btDevicesList->addChild(ui::label({
+      .text = "No matching devices.",
+      .fontSize = 13.0F,
+      .color = ColorSpec{.fixed = kNotchTextMuted},
+  })));
+  d.btNoMatchesLabel->setVisible(false);
 }
 // ===========================================================================
 // Tab 10 — System Performance
@@ -9736,12 +10239,14 @@ void Bar::buildNotchTabSystem(BarInstance& instance) {
 
   // Memory row.
   d.sysMemUsed = static_cast<Label*>(t->addChild(ui::label({.text = "0 GiB", .fontSize = 28.0F,
-                                                              .fontWeight = FontWeight::Bold,
-                                                              .color = ColorSpec{.fixed = kNotchText}})));
+                                                             .fontWeight = FontWeight::Bold,
+                                                             .color = ColorSpec{.fixed = kNotchText}})));
   d.sysMemUsed->setPosition(16.0F + cardStep + 16.0F, cardY + 44.0F);
   d.sysMemTotal = static_cast<Label*>(t->addChild(ui::label({.text = "/ 0 GiB", .fontSize = 13.0F,
-                                                              .color = ColorSpec{.fixed = kNotchTextMuted}})));
-  d.sysMemTotal->setPosition(16.0F + cardStep + 90.0F, cardY + 48.0F);
+                                                              .color = ColorSpec{.fixed = kNotchTextMuted},
+                                                            .width = cardW})));
+  d.sysMemTotal->setTextAlign(TextAlign::End);
+  d.sysMemTotal->setPosition(16.0F + cardStep + 16.0F, cardY + 48.0F);
   d.sysMemPct = static_cast<Label*>(t->addChild(ui::label({.text = "0%", .fontSize = 12.0F,
                                                             .color = ColorSpec{.fixed = kNotchTextMuted}})));
   d.sysMemPct->setPosition(16.0F + cardStep + 16.0F, cardY + 80.0F);
@@ -10327,6 +10832,19 @@ bool Bar::handleNotchPointerEvent(BarInstance& instance, const PointerEvent& eve
           event.axisValue120, event.axisLines, event.axisGestureSerial
       );
     }
+    // Search tab (7): forward pointer axis events to the search results ScrollView
+    // so two-finger touchpad scrolling works through the app results list.
+    if (instance.notchActiveTab == 7) {
+      auto& d = instance.notchDashboard;
+      if (d.searchResultsList != nullptr &&
+          sy >= kNotchContentY + 46.0F && sy <= kNotchContentY + kNotchContentH &&
+          sx >= kNotchContentX && sx <= kNotchContentX + kNotchContentW) {
+        return instance.inputDispatcher.pointerAxis(
+            sx, sy, event.axis, event.axisSource, event.axisValue, event.axisDiscrete,
+            event.axisValue120, event.axisLines, event.axisGestureSerial
+        );
+      }
+    }
     // Home tab Column 4: Bluetooth device list vertical scroll.
     if (instance.notchActiveTab == 0 && m_bluetooth != nullptr &&
         sy >= kNotchContentY && sy <= kNotchContentY + kNotchContentH &&
@@ -10349,24 +10867,28 @@ bool Bar::handleNotchPointerEvent(BarInstance& instance, const PointerEvent& eve
         sy >= kNotchContentY + 78.0F && sy <= kNotchContentY + 200.0F &&
         sx >= kNotchContentX && sx <= kNotchContentX + kNotchContentW) {
       auto& d = instance.notchDashboard;
-      // Count unique applications across playback and recording streams.
-      std::unordered_set<std::string> appNames;
-      for (const auto& s : m_audio->state().programOutputs) {
-        appNames.insert(s.applicationName.empty() ? s.name : s.applicationName);
-      }
-      for (const auto& s : m_audio->state().sourceOutputs) {
-        appNames.insert(s.applicationName.empty() ? s.name : s.applicationName);
-      }
-      const int appCount = static_cast<int>(appNames.size());
+      // Compute total content height: each group = 1 header row + expanded instance rows.
+      float totalContentH = 0.0F;
       const float rowStride = 52.0F;
-      const float viewportH = 122.0F;
-      const float maxScrollY = std::max(0.0f, static_cast<float>(appCount) * rowStride - viewportH);
-      if (event.axisValue > 0.0 && d.soundAppsScrollY > 0.0F) {
-        d.soundAppsScrollY = std::max(0.0F, d.soundAppsScrollY - rowStride * 0.5F);
-      } else if (event.axisValue < 0.0 && d.soundAppsScrollY < maxScrollY) {
-        d.soundAppsScrollY = std::min(maxScrollY, d.soundAppsScrollY + rowStride * 0.5F);
+      const float instH = 34.0F;
+      const float instGap = 6.0F;
+      const float headerBottomGap = 8.0F;
+      for (const auto& gv : d.soundGroups) {
+        totalContentH += rowStride; // header row
+        if (!gv.collapsed) {
+          totalContentH += headerBottomGap +
+              static_cast<float>(gv.instanceRows.size()) * instH +
+              static_cast<float>(gv.instanceRows.size() - 1) * instGap;
+        }
       }
-      d.soundStreamSnapshotHash = "0"; // force immediate re-render with new offset
+      const float viewportH = 122.0F;
+      const float maxScrollY = std::max(0.0f, totalContentH - viewportH);
+      if (event.axisValue > 0.0 && d.soundAppsScrollY > 0.0F) {
+        d.soundAppsScrollY = std::max(0.0F, d.soundAppsScrollY - instH * 0.5F);
+      } else if (event.axisValue < 0.0 && d.soundAppsScrollY < maxScrollY) {
+        d.soundAppsScrollY = std::min(maxScrollY, d.soundAppsScrollY + instH * 0.5F);
+      }
+      layoutSoundGroups(instance, instance.surface->renderTarget().renderer());
       return true;
     }
     // Bluetooth tab: wheel scroll over right card (Unified Devices list).

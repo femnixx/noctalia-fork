@@ -208,6 +208,33 @@ struct BarConfig {
   bool dynamicNotch = true;
   // Hover expands the notch; click toggles regardless. Ignored when dynamicNotch is false.
   bool notchHoverExpand = true;
+  // Collapsed pill width/height in logical pixels.
+  std::int32_t notchCollapsedWidth = 210;
+  std::int32_t notchCollapsedHeight = 34;
+  // Expanded panel width/height in logical pixels.
+  std::int32_t notchExpandedWidth = 1020;
+  std::int32_t notchExpandedHeight = 330;
+  // Collapsed / expanded bottom corner radius in logical pixels.
+  std::int32_t notchCollapsedRadius = 16;
+  std::int32_t notchExpandedRadius = 26;
+  // Top margin from the screen edge (0 = flush to the edge like macOS).
+  std::int32_t notchTopMargin = 0;
+  // Click toggles the notch regardless of hover state.
+  bool notchClickExpand = true;
+  // Small delay before honoring an expand trigger, to avoid accidental expansion (ms).
+  std::int32_t notchExpandDelayMs = 0;
+  // Debounce delay on pointer leave before collapsing (ms).
+  std::int32_t notchCollapseDelayMs = 250;
+  // Auto-collapse after the notch expands (ms); 0 disables auto-collapse.
+  std::int32_t notchAutoCollapseTimeoutMs = 0;
+  // Widget slots rendered when the notch is collapsed (empty = hardcoded pill).
+  std::vector<std::string> notchCollapsedStart;
+  std::vector<std::string> notchCollapsedCenter;
+  std::vector<std::string> notchCollapsedEnd;
+  // Widget slots rendered when the notch is expanded (empty = hardcoded dashboard).
+  std::vector<std::string> notchExpandedStart;
+  std::vector<std::string> notchExpandedCenter;
+  std::vector<std::string> notchExpandedEnd;
   // Inset from each end of the bar along its main axis. ConfigService::resolveForOutput turns a percentage
   // into pixels of the output's main axis, so per-output configs always hold pixels.
   LengthSpec marginEnds = LengthSpec::fromPixels(100);
