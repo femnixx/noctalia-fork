@@ -434,16 +434,24 @@ void BluetoothTab::setActive(bool active) {
       m_service->refresh();
     }
     // Auto-start discovery when the tab becomes visible so devices appear
-    // without requiring the user to manually click Rescan.
-    if (m_service != nullptr && m_service->state().powered && m_service->state().adapterPresent) {
+    // without requiring the user to manually click Rescan. Power on the
+    // adapter first if needed, then start discovery once it is powered.
+    if (m_service != nullptr && m_service->state().adapterPresent) {
       m_discoveryLease = DiscoveryLease::Pending;
-      m_service->startDiscovery();
+      m_startDiscoveryPending = true;
+      if (m_service->state().powered) {
+        m_service->startDiscovery();
+        m_startDiscoveryPending = false;
+      } else {
+        m_service->setPowered(true);
+      }
       m_discoveryTimer.start(kDiscoveryTimeout, [this] {
         stopRequestedDiscovery();
       });
     }
   } else {
     stopRequestedDiscovery();
+    m_startDiscoveryPending = false;
   }
 }
 
@@ -485,6 +493,11 @@ void BluetoothTab::syncDiscoveryLease() {
     // A powered-down adapter cannot be discovering, so BlueZ already dropped the session.
     releaseDiscoveryLease();
     return;
+  }
+  // Start pending discovery once the adapter is powered on (async power-on completes via BlueZ).
+  if (m_startDiscoveryPending) {
+    m_service->startDiscovery();
+    m_startDiscoveryPending = false;
   }
   if (m_discoveryLease == DiscoveryLease::Pending) {
     // StartDiscovery is async; the lease is only confirmed once BlueZ reports Discovering.
@@ -889,7 +902,6 @@ void BluetoothTab::rebuildDeviceList(Renderer& renderer) {
     return;
   }
 
-  Flex* bucketCard = nullptr;
   DeviceBucket currentBucket = DeviceBucket::Connected;
   bool first = true;
   for (const auto& device : devices) {
@@ -907,18 +919,26 @@ void BluetoothTab::rebuildDeviceList(Renderer& renderer) {
         sectionText = i18n::tr("control-center.bluetooth.sections.available");
         break;
       }
-      auto card = ui::column({
-          .configure = [scale, opacity = panelCardOpacity()](Flex& c) { applySectionCardStyle(c, scale, opacity); },
+      auto sectionHeader = ui::column({
+          .configure = [scale](Flex& c) {
+            c.setPadding(Style::spaceMd * scale, Style::spaceMd * scale, Style::spaceXs * scale, Style::spaceXs * scale);
+          },
       });
-      card->addChild(makeCardHeaderRow(sectionText, scale));
-      bucketCard = card.get();
-      m_list->addChild(std::move(card));
+      sectionHeader->addChild(
+          ui::label({
+              .text = sectionText,
+              .fontSize = Style::fontSizeBody * scale,
+              .fontWeight = FontWeight::Bold,
+              .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
+          })
+      );
+      m_list->addChild(std::move(sectionHeader));
       currentBucket = bucket;
       first = false;
     }
     auto row = std::make_unique<BluetoothDeviceRow>(device, m_service, scale);
     auto* rowPtr = row.get();
-    bucketCard->addChild(std::move(row));
+    m_list->addChild(std::move(row));
     m_deviceRows.emplace(rowPtr->devicePath(), rowPtr);
   }
   m_list->layout(renderer);
