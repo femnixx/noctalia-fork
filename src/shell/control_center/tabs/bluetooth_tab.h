@@ -13,6 +13,7 @@
 
 class BluetoothDeviceRow;
 class Button;
+class Collapsible;
 class Flex;
 class Input;
 class Label;
@@ -85,6 +86,8 @@ private:
 
   Timer m_discoveryTimer;
   DiscoveryLease m_discoveryLease = DiscoveryLease::None;
+  // Deferred start of discovery while waiting for the adapter to power on (setActive when off).
+  bool m_startDiscoveryPending = false;
 
   std::unordered_map<std::string, BluetoothDeviceRow*> m_deviceRows;
 
